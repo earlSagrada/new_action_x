@@ -19,12 +19,16 @@ else
 fi
 echo
 
+# Detect the port Xray actually listens on (XHTTP=8500, TCP-Vision=443)
+XRAY_PORT="$(grep -oP '(?<="port": )[0-9]+' /usr/local/etc/xray/config.json | head -n1 || true)"
+XRAY_PORT="${XRAY_PORT:-443}"
+
 # 3. Check port listening
-echo "[3] Checking if port 443 is open:"
-if ss -tulnp | grep -q ':443'; then
-    echo "✔ Port 443 bound"
+echo "[3] Checking if Xray port $XRAY_PORT is open:"
+if ss -tulnp | grep -q ":$XRAY_PORT"; then
+    echo "✔ Port $XRAY_PORT bound"
 else
-    echo "✘ Port 443 NOT listening"
+    echo "✘ Port $XRAY_PORT NOT listening"
 fi
 echo
 
@@ -82,7 +86,7 @@ if [[ -z "$UUID" ]]; then
     exit 0
 fi
 
-if curl --proxy "vless://${UUID}@127.0.0.1:443" -Is https://www.cloudflare.com >/dev/null 2>&1; then
+if curl --proxy "vless://${UUID}@127.0.0.1:${XRAY_PORT}" -Is https://www.cloudflare.com >/dev/null 2>&1; then
     echo "✔ Xray inbound reachable from VPS"
 else
     echo "✘ Xray inbound NOT reachable from VPS"

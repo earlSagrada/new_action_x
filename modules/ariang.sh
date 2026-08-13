@@ -64,8 +64,13 @@ install_ariang_component() {
 =====================================================================
 IMPORTANT: AriaNg connection settings must be configured manually in the UI
 
+  >>> AriaNg DEFAULTS TO PORT 6800 — YOU MUST CHANGE IT TO 443 <<<
+  This is the #1 reason AriaNg shows "disconnected". Port 6800 is NOT
+  exposed here (Nginx terminates TLS on 443), so the default will always
+  fail. Changing your domain / using a new browser resets this default.
+
   - Host: ${DOMAIN:-<your-domain>}
-  - Port: (set 443 when using HTTPS)
+  - Port: 443            (change from the default 6800!)
   - Secure/TLS: ON
   - Path: /jsonrpc
 

@@ -185,12 +185,18 @@ journalctl -u xray -f
 ```
 nginx -t
 
-### AriaNg common pitfall — wrong connection host/port
+### AriaNg common pitfall — default port is 6800, you MUST change it to 443
+
+> **This is the #1 reason AriaNg fails to connect.** AriaNg ships with a default RPC
+> **port of `6800`**. Behind this project's Nginx (TLS on 443), port 6800 is not exposed,
+> so a fresh AriaNg profile will always show "disconnected". **You must set the port to `443`.**
+> Because AriaNg stores its connection profile per-origin in the browser, changing your
+> domain (or using a fresh browser) resets it back to the 6800 default — reconfigure it.
 
 If AriaNg reports "disconnected" while aria2 is running and reachable locally, make sure the UI connection uses your public domain + path /jsonrpc (NOT 127.0.0.1:6800). Example AriaNg settings:
 
 - Host: icetea-shinchan.xyz
-- Port: **443**
+- Port: **443**  ← change this from the default 6800
 - Secure/TLS: ON
 - Path: /jsonrpc
 - Token: <your rpc-secret value>
@@ -206,7 +212,7 @@ How to set a correct connection in AriaNg:
 - Open a fresh browser/Incognito and navigate to `https://<your-domain>/ariang/`.
 - In AriaNg connection settings set:
     - Host: `<your-domain>`
-    - Port: **443**
+    - Port: **443**  ← IMPORTANT: AriaNg defaults to 6800, you must change it to 443
     - Secure/TLS: ON
     - Path: `/jsonrpc`
     - Token: paste your RPC secret printed during aria2 installation (we do not inject the secret into the UI).
@@ -246,6 +252,17 @@ sudo bash modules/xray.sh
 ```
 
 **Note:** After switching modes, you'll need to update your client configuration with the new connection details and port.
+
+---
+
+## ☁️ Cloudflare / DNS Setup (important for Xray)
+
+If your website loads but **Xray won't connect**, it's almost always Cloudflare's orange-cloud
+proxy: Reality on port 8500 must connect **directly** to your VPS, and the CF proxy neither
+forwards port 8500 nor lets Reality's TLS pass through. Set the Xray DNS record to
+**DNS-only (grey cloud)**. Full explanation and step-by-step config:
+
+➡️ See [docs/cloudflare-setup.md](docs/cloudflare-setup.md)
 
 ---
 
