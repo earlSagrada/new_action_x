@@ -1,143 +1,71 @@
 # Cloudflare 设置指南（Xray / AriaNg / FileBrowser）
 
-本文解释在 Cloudflare 上如何为本项目正确配置 DNS，以及背后的原理。
-如果你的**网页能打开但 Xray 连不上**，几乎都是本文描述的「橙色云朵代理」问题。
+本项目使用 **REALITY "偷自己"** 架构：Xray 在 **TCP 443** 上以你**自己的域名和真实证书**作伪装，
+非代理流量（浏览器、主动探测）会被转发给本机 nginx，看到的是你真实的网站。
+因此**域名必须直接解析到 VPS（灰色云朵 / 仅 DNS）**。安装器的预检会自动检查这一点。
 
 ---
 
-## TL;DR（快速结论）
+## TL;DR
 
-| 服务 | 端口 | Cloudflare 代理（橙色云朵） | 说明 |
+| 记录 | 类型 | 内容 | 代理状态 |
 | --- | --- | --- | --- |
-| 网站 / AriaNg / FileBrowser | 443 (HTTPS) | ✅ 可以开（灰色也行） | 走标准 HTTP/HTTPS，CF 能代理 |
-| **Xray VLESS-Reality** | **8500** | ❌ **必须灰色（仅 DNS）** | 非标准端口 + Reality 直连，CF 代理会破坏它 |
+| `example.com` | A | VPS IPv4 | ⚪ **仅 DNS（灰色）** |
+| `file`（完整安装时） | A 或 CNAME | VPS IPv4 / `example.com` | ⚪ **仅 DNS（灰色）** |
 
-**Xray 用到的那条 DNS 记录，代理状态必须是「灰色云朵 / 仅 DNS」。**
+服务商安全组 / 防火墙放行：**TCP 80、TCP 443、UDP 443** 和你的 SSH 端口。
+旧版本用到的 **8500 端口已不再需要**，可以关掉。
 
 ---
 
-## 一、橙色云朵 vs 灰色云朵
+## 一、为什么不能开橙色云朵
 
-Cloudflare 每条 DNS 记录都有一个「代理状态」开关：
+- **🟠 橙色云朵**：域名解析到 Cloudflare 的 IP（`104.x` / `172.67.x` 等），CF 会**终止 TLS**
+  （用它自己的证书解密再重新加密）。REALITY 依赖端到端未被篡改的 TLS 握手，任何中间人
+  （包括 CF 代理）都会让握手失败。
+- **⚪ 灰色云朵**：域名直接解析到 VPS，流量直连，Cloudflare 不插手。
 
-- **🟠 橙色云朵（已代理 / Proxied）**
-  - 域名解析出来的是 **Cloudflare 的 IP**（如 `104.21.x.x` / `172.67.x.x`），不是你的 VPS。
-  - 所有流量先到 Cloudflare，再由 CF 转发到你的源站。
-  - CF 会**终止 TLS**（用它自己的证书解密流量再重新加密），并且**只转发有限的几个端口**。
-  - 好处：隐藏源站真实 IP、抗 DDoS、CDN 缓存。
+> 一句话：**REALITY 必须直连源站。**
 
-- **⚪ 灰色云朵（仅 DNS / DNS only）**
-  - 域名直接解析成**你的 VPS 真实 IP**。
-  - 流量**直连**你的服务器，Cloudflare 不插手。
-  - 代价：暴露源站 IP，失去 CF 的防护/缓存。
-
-判断方法——在本地跑：
+自查（Windows PowerShell）：
 
 ```powershell
-nslookup shinchan-choco-ice.uk
+nslookup example.com      # 应返回 VPS 的 IP，而不是 104.x / 172.67.x
 ```
 
-- 返回 `104.x` / `172.67.x` → 橙色云朵（被代理）
-- 返回你的 VPS IP（如 `192.248.151.183`）→ 灰色云朵（仅 DNS）
+## 二、为什么"偷自己"比"偷 www.cloudflare.com"更安全
 
----
+旧版本把 SNI 伪装成 `www.cloudflare.com`，但你的 VPS IP 并不属于 Cloudflare，且端口是 8500，
+"SNI 与 IP 归属不符 + 非标准端口"本身就是明显特征。
 
-## 二、为什么 Xray Reality 不能走橙色云朵
+现在：
 
-Xray 的 XHTTP + Reality 配置监听在 **8500** 端口，客户端需要**直连**你的 VPS。橙色云朵会同时踩两个雷：
+- SNI = 你自己的域名，与 IP 完全匹配；端口为标准 443；
+- 浏览器或探测者访问 `https://example.com` 会看到真实网站和合法的 Let's Encrypt 证书；
+- 只有持有你的 UUID + REALITY 公钥 + shortId 的客户端才能使用代理。
 
-### 1. 端口不被代理
+## 三、能否继续用橙色云朵保护网站？
 
-Cloudflare 代理**只转发固定的一小撮 HTTP/HTTPS 端口**（80、443、2053、2083、2087、2096、8443 等）。
-**8500 不在列表内**，所以经过 CF 代理的请求根本到不了你的服务器，表现就是**连接超时**：
+不能与本架构共存：443 端口的 TCP 由 Xray 接管，域名必须灰色。若需要隐藏源站 IP，
+可以考虑 **XHTTP + CDN** 的独立方案（不在本项目一键范围内）。
 
-```
-* connect to 104.21.33.159 port 8500 ... failed: Timed out
-* Failed to connect to shinchan-choco-ice.uk:8500 ...
-curl: (28) ...
-```
+## 四、常见坑
 
-注意上面解析出的是 CF 的 IP，说明流量压根没到 VPS。
+- **服务商外层防火墙**：系统内的 `ufw` 之外，还要在 AWS/Oracle/Vultr 等控制台放行端口。
+- **DNS 生效有延迟**：改完后等 1~5 分钟再运行安装器（预检失败时会提示原因）。
+- **AriaNg 端口是 443**：AriaNg 连接设置中端口要从默认 `6800` 改成 `443`、路径 `/jsonrpc`、开启 HTTPS。
+- **SSL/TLS 模式**：灰色云朵时 Cloudflare 的 SSL/TLS 设置与本项目无关。
 
-### 2. Reality 依赖真实 TLS 直连
-
-即使你把 Xray 改到 443，橙色云朵仍然行不通：
-
-- Reality 的核心是**伪装成对某个真实网站（如 `www.cloudflare.com`）的 TLS 握手**，靠的是端到端未被篡改的 TLS 指纹。
-- 橙色云朵会**解密并重建 TLS**（TLS termination），Reality 的握手特征被破坏，服务端直接判定为非法流量并断开。
-
-> 一句话：**Reality 必须直连源站，任何中间人（含 CF 代理）都会让它失败。**
-
----
-
-## 三、两种可行方案
-
-### 方案 A：主域名整体走「仅 DNS」（本项目当前采用）
-
-把主域名的 A 记录改成灰色云朵，所有服务（网页 + Xray）都直连 VPS。
-
-| 名称 | 类型 | 内容 | 代理状态 |
-| --- | --- | --- | --- |
-| `shinchan-choco-ice.uk` | A | `192.248.151.183` | ⚪ 仅 DNS（灰色） |
-| `file` | CNAME | `shinchan-choco-ice.uk` | ⚪ 仅 DNS（灰色） |
-| `www` | CNAME | `shinchan-choco-ice.uk` | ⚪ 仅 DNS（灰色） |
-
-- ✅ 最简单，Xray 直接用主域名 `shinchan-choco-ice.uk:8500` 即可连通。
-- ⚠️ 缺点：**源站真实 IP 对外暴露**，失去 Cloudflare 的 DDoS 防护和 CDN。
-
-> CNAME 记录跟随目标的代理状态；主域名设为灰色后，`file` / `www` 也应保持灰色，避免又走回代理。
-
-### 方案 B：网站走代理，单独一条灰色记录给 Xray（更安全）
-
-主域名继续用橙色云朵保护网站，另开一个**仅 DNS** 的子域名专供 Xray 直连。
-
-| 名称 | 类型 | 内容 | 代理状态 |
-| --- | --- | --- | --- |
-| `shinchan-choco-ice.uk` | A | `192.248.151.183` | 🟠 已代理（网站/AriaNg/FileBrowser） |
-| `direct` | A | `192.248.151.183` | ⚪ 仅 DNS（灰色，给 Xray） |
-
-然后把 VLESS 链接里的**连接地址**改成 `direct.shinchan-choco-ice.uk`，端口仍为 `8500`：
-
-- **SNI 保持 `www.cloudflare.com` 不变**（这是 Reality 的伪装目标，与你的域名无关）。
-- `pbk` / `sid` / `uuid` / `path=/xray` / `type=xhttp` 全部照旧。
-
-- ✅ 网站仍受 CF 保护，只有 Xray 那条记录暴露 IP。
-- ⚠️ 注意：`direct` 子域名仍然暴露了源站 IP（这是直连所必需的，无法避免）。
-
----
-
-## 四、注意事项 / 常见坑
-
-- **SSL/TLS 加密模式**：如果主域名走橙色云朵，Cloudflare 后台 SSL/TLS 模式请设为 **Full (strict)**，与源站的 Let's Encrypt 证书匹配，避免重定向循环。灰色云朵则与此设置无关。
-- **AriaNg 端口仍是 443**：无论走不走代理，AriaNg 连接设置里的端口都要从默认 `6800` 改成 `443`、路径 `/jsonrpc`、开启 TLS。详见 README。
-- **服务商防火墙 / 安全组**：把 DNS 改成灰色后，还要确认 VPS 服务商（AWS/Oracle/Vultr 等）的**外层安全组**放行了 TCP/UDP **8500**，以及 443。这一层独立于系统内的 `ufw`/`iptables`。
-- **DNS 生效有延迟**：改完代理状态后等 1~2 分钟，再用下面的命令验证。
-
----
-
-## 五、验证清单
-
-本地（Windows PowerShell）：
+## 五、验证
 
 ```powershell
-# 1. 确认域名解析到 VPS 真实 IP，而不是 CF 的 104.x / 172.67.x
-nslookup shinchan-choco-ice.uk
-
-# 2. 确认 8500 端口能直连（应显示 Connected，而不是 Timed out）
-curl.exe -v telnet://shinchan-choco-ice.uk:8500
+nslookup example.com                       # 1. 解析到 VPS 真实 IP
+curl.exe -I https://example.com            # 2. 能看到正常网站（经由 REALITY 回落到 nginx）
 ```
 
 VPS 上：
 
 ```bash
-# Xray 是否在 8500 监听
-ss -tulnp | grep 8500
-
-# 连接时实时看错误日志
-tail -f /var/log/xray/error.log
-
-# 一键自检（会自动识别端口）
-xray-check
+sudo xray-check        # 一键自检：服务、端口、证书、伪装网站、真实代理请求
+sudo new-action-x --show   # 再次显示链接和二维码
 ```
-
-只要 `nslookup` 返回真实 IP 且 `curl telnet` 能 `Connected`，客户端用对应地址即可连上 Xray。

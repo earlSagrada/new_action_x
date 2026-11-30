@@ -1,289 +1,313 @@
 #!/usr/bin/env bash
+# Xray VLESS + REALITY ("self-steal" from the local nginx) on TCP 443.
+#
+#   bash xray.sh               install / reinstall with NEW keys
+#   bash xray.sh --update      re-render config, KEEP existing keys (also migrates old installs)
+#   bash xray.sh --regen-keys  same as a fresh install (new UUID, keys, shortId)
+#   bash xray.sh --show        print the client link + QR code
+#
+# Env: DOMAIN, PROTOCOL=vision|xhttp, SECURITY_LEVEL=standard|paranoid
 set -euo pipefail
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-SCRIPT_ROOT="$(cd "$MODULE_DIR/.." && pwd)"
-TEMPLATE_DIR="$SCRIPT_ROOT/config/xray"
+SCRIPT_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+source "$SCRIPT_DIR/modules/common.sh"
 
-# Configuration style: "xhttp" (default) or "tcp" (old xtls-vision)
-CONFIG_STYLE="${CONFIG_STYLE:-xhttp}"
-
+TEMPLATE_DIR="$SCRIPT_DIR/config/xray"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
+QR_PNG="$STATE_DIR/xray_qr.png"
+LINK_FILE="$STATE_DIR/vless_link.txt"
+LEGACY_PUBKEY="$SCRIPT_DIR/config/xray_public_key"
 
-log() { echo -e "\e[32m[*]\e[0m $*"; }
-err() { echo -e "\e[31m[!]\e[0m $*" >&2; }
+# CONFIG_STYLE is the pre-2026.12 name of PROTOCOL ("tcp" meant Vision).
+PROTOCOL="${PROTOCOL:-${CONFIG_STYLE:-}}"
+[[ "$PROTOCOL" == "tcp" ]] && PROTOCOL="vision"
+SECURITY_LEVEL="${SECURITY_LEVEL:-standard}"
 
-# ---------------- Xray install check ----------------
+# ---------------------------------------------------------------- install
+xray_version() {
+  "$XRAY_BIN" version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true
+}
+
 install_xray() {
-  if ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
-    log "Installing Xray core..."
-    bash <(curl -L https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh)
-  else
-    log "Xray core already installed."
-  fi
+  apt_install curl jq openssl qrencode
+  local installer
+  installer="$(mktemp)"
+  # The official installer verifies the release .dgst (SHA-256) and runs Xray as the
+  # unprivileged "xray" user. "install" only upgrades when a newer release exists.
+  curl -fsSL -o "$installer" https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh
+  log "Installing/upgrading Xray core (official installer, checksum-verified)..."
+  bash "$installer" install >/dev/null
+  rm -f "$installer"
+
+  local v
+  v="$(xray_version)"
+  [[ -n "$v" ]] || die "Xray is not installed correctly."
+  version_ge "$v" "$MIN_XRAY_VERSION" \
+    || die "Xray $v is older than $MIN_XRAY_VERSION (kernel MPTCP RCE mitigation). Upgrade failed?"
+  log "Xray core v$v."
+
+  install -d -m 755 /etc/systemd/system/xray.service.d
+  install -m 644 "$SCRIPT_DIR/config/systemd/xray.service.override" \
+    /etc/systemd/system/xray.service.d/20-new-action-x.conf
+  systemctl daemon-reload
 }
 
-# ---------------- Firewall ----------------
-open_ports() {
-  if [[ "$CONFIG_STYLE" == "xhttp" ]]; then
-    log "Ensuring firewall allows 8500 (TCP/UDP) for XHTTP+Reality..."
-    PORT=8500
-  else
-    log "Ensuring firewall allows 443 and 8443 (TCP/UDP) for TCP+XTLS-Vision+Reality..."
-    PORT=443
-    PORT_FALLBACK=8443
-  fi
+xray_group() {
+  local u
+  u="$(systemctl show -p User --value xray 2>/dev/null || true)"
+  [[ -n "$u" ]] && id -gn "$u" 2>/dev/null || echo nogroup
+}
 
-  if command -v ufw >/dev/null 2>&1; then
-    ufw allow $PORT/tcp || true
-    ufw allow $PORT/udp || true
-    if [[ -n "${PORT_FALLBACK:-}" ]]; then
-      ufw allow $PORT_FALLBACK/tcp || true
-      ufw allow $PORT_FALLBACK/udp || true
+# ---------------------------------------------------------------- keys
+gen_x25519() {
+  local out
+  out="$("$XRAY_BIN" x25519 "$@")"
+  X_PRIV="$(awk -F': *' '/^PrivateKey/{print $2}' <<<"$out")"
+  X_PUB="$(awk -F': *' '/^Password/{print $2}' <<<"$out")"
+  [[ -n "$X_PRIV" && -n "$X_PUB" ]] || die "Could not parse 'xray x25519' output."
+}
+
+generate_core_keys() {
+  UUID="$("$XRAY_BIN" uuid)"
+  gen_x25519
+  PRIVATE_KEY="$X_PRIV"; PUBLIC_KEY="$X_PUB"
+  SHORT_ID="$(openssl rand -hex 8)"
+  XHTTP_PATH="/$(openssl rand -hex 6)"
+}
+
+# VLESS Encryption (mlkem768x25519plus): ephemeral hybrid ML-KEM-768 + X25519 key exchange
+# inside the REALITY tunnel. X25519 authentication is chosen on purpose: the ephemeral
+# exchange is already post-quantum, and a short key keeps links/QR codes usable.
+generate_vless_encryption() {
+  local out
+  out="$("$XRAY_BIN" vlessenc)"
+  DECRYPTION="$(grep -m1 '"decryption"' <<<"$out" | sed -E 's/.*"decryption": *"([^"]+)".*/\1/')"
+  ENCRYPTION="$(grep -m1 '"encryption"' <<<"$out" | sed -E 's/.*"encryption": *"([^"]+)".*/\1/')"
+  [[ "$DECRYPTION" == mlkem768x25519plus.* && "$ENCRYPTION" == mlkem768x25519plus.* ]] \
+    || die "Could not parse 'xray vlessenc' output."
+}
+
+# Client "encryption" from server "decryption" (X25519 auth: last field is the private key).
+derive_encryption() {
+  local dec="$1" key prefix
+  key="${dec##*.}"
+  prefix="$(cut -d. -f1-2 <<<"$dec")"
+  gen_x25519 -i "$key"
+  ENCRYPTION="${prefix}.0rtt.${X_PUB}"
+}
+
+generate_mldsa65() {
+  local out
+  out="$("$XRAY_BIN" mldsa65 "$@")"
+  MLDSA_SEED="$(awk -F': *' '/^Seed/{print $2}' <<<"$out")"
+  MLDSA_VERIFY="$(awk -F': *' '/^Verify/{print $2}' <<<"$out")"
+  [[ -n "$MLDSA_SEED" && -n "$MLDSA_VERIFY" ]] || die "Could not parse 'xray mldsa65' output."
+}
+
+# REALITY hides the 3309-byte ML-DSA-65 signature inside a fake certificate padded to
+# the target's chain length, so the self-steal target (nginx) must present >= 3500 bytes.
+MLDSA_MIN_CHAIN="${MLDSA_MIN_CHAIN:-3500}"
+cert_chain_bytes() {
+  local pem="${CERT_CHAIN_FILE:-/etc/letsencrypt/live/$DOMAIN/fullchain.pem}" total=0 tmp f
+  if [[ ! -r "$pem" ]]; then echo 0; return; fi
+  tmp="$(mktemp -d)"
+  awk -v d="$tmp" '/BEGIN CERTIFICATE/{n++} n{print > (d "/c" n ".pem")}' "$pem"
+  for f in "$tmp"/c*.pem; do
+    [[ -f "$f" ]] || continue
+    total=$(( total + $(openssl x509 -in "$f" -outform DER 2>/dev/null | wc -c) ))
+  done
+  rm -rf "$tmp"
+  echo "$total"
+}
+
+apply_security_level() {
+  if [[ "$SECURITY_LEVEL" == "paranoid" ]]; then
+    if [[ -z "${DECRYPTION:-}" || "$DECRYPTION" == "none" ]]; then
+      generate_vless_encryption
+    elif [[ -z "${ENCRYPTION:-}" || "$ENCRYPTION" == "none" ]]; then
+      derive_encryption "$DECRYPTION"
     fi
-  fi
-
-  if command -v iptables >/dev/null 2>&1; then
-    iptables -I INPUT -p tcp --dport $PORT -j ACCEPT || true
-    iptables -I INPUT -p udp --dport $PORT -j ACCEPT || true
-    if [[ -n "${PORT_FALLBACK:-}" ]]; then
-      iptables -I INPUT -p tcp --dport $PORT_FALLBACK -j ACCEPT || true
-      iptables -I INPUT -p udp --dport $PORT_FALLBACK -j ACCEPT || true
+    local chain
+    chain="$(cert_chain_bytes)"
+    if (( chain < MLDSA_MIN_CHAIN )); then
+      MLDSA_SEED=""; MLDSA_VERIFY=""
+      record_warning "ML-DSA-65 skipped: certificate chain is ${chain} bytes (REALITY needs >= ${MLDSA_MIN_CHAIN}). VLESS ML-KEM-768 encryption is still active."
+    elif [[ -z "${MLDSA_SEED:-}" ]]; then
+      generate_mldsa65
+    elif [[ -z "${MLDSA_VERIFY:-}" ]]; then
+      generate_mldsa65 -i "$MLDSA_SEED"
     fi
-  fi
-}
-
-# ---------------- Reality keypair ----------------
-generate_reality_keys() {
-  log "Generating Reality keypair..."
-
-  local TMP_KEYS="/tmp/xray_keys_$$.txt"
-  rm -f "$TMP_KEYS"
-
-  if ! "$XRAY_BIN" x25519 >"$TMP_KEYS" 2>&1; then
-    err "xray x25519 failed:"
-    cat "$TMP_KEYS" || true
-    exit 1
-  fi
-
-  local priv_line pass_line
-
-  priv_line="$(grep -i 'PrivateKey' "$TMP_KEYS" | head -n1 || true)"
-  pass_line="$(grep -i 'Password'   "$TMP_KEYS" | head -n1 || true)"
-
-  PRIVATE_KEY="$(printf '%s\n' "$priv_line" | awk -F': *' '{print $2}')"
-  PUBLIC_KEY="$(printf '%s\n' "$pass_line" | awk -F': *' '{print $2}')"
-
-  rm -f "$TMP_KEYS"
-
-  if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
-    err "Failed to parse Reality keypair (PrivateKey/Password missing)."
-    exit 1
-  fi
-
-  UUID="$(cat /proc/sys/kernel/random/uuid)"
-  SHORT_ID="$(openssl rand -hex 4)"
-
-  export PRIVATE_KEY PUBLIC_KEY UUID SHORT_ID
-
-  log "Reality keys:"
-  log "  UUID:       $UUID"
-  log "  PublicKey:  $PUBLIC_KEY"
-  log "  PrivateKey: $PRIVATE_KEY"
-  log "  ShortId:    $SHORT_ID"
-}
-
-
-# ---------------- Render template ----------------
-render_config() {
-  local template_file
-
-  if [[ "$CONFIG_STYLE" == "xhttp" ]]; then
-    template_file="$TEMPLATE_DIR/reality-xhttp.json.template"
   else
-    template_file="$TEMPLATE_DIR/reality.json.template"
+    DECRYPTION="none"; ENCRYPTION="none"; MLDSA_SEED=""; MLDSA_VERIFY=""
   fi
-
-  if [[ ! -f "$template_file" ]]; then
-    err "Template not found: $template_file"
-    exit 1
-  fi
-
-  log "Rendering Xray config from template: $(basename "$template_file")"
-
-  rm -f "$XRAY_CONFIG"
-
-  sed \
-    -e "s|{{UUID}}|$UUID|g" \
-    -e "s|{{PRIVATE_KEY}}|$PRIVATE_KEY|g" \
-    -e "s|{{SHORT_ID}}|$SHORT_ID|g" \
-    "$template_file" > "$XRAY_CONFIG"
 }
 
-# ---------------- Load existing keys from config ----------------
+# Loads keys from the current config (works for both new and pre-2026.12 layouts).
 load_existing_keys() {
-  if [[ ! -f "$XRAY_CONFIG" ]]; then
-    err "Xray config not found: $XRAY_CONFIG"
-    return 1
+  [[ -f "$XRAY_CONFIG" ]] || return 1
+  local c="$XRAY_CONFIG"
+  UUID="$(jq -r '.inbounds[0].settings.clients[0].id // empty' "$c")"
+  PRIVATE_KEY="$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey // empty' "$c")"
+  SHORT_ID="$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // empty' "$c")"
+  DECRYPTION="$(jq -r '.inbounds[0].settings.decryption // "none"' "$c")"
+  MLDSA_SEED="$(jq -r '.inbounds[0].streamSettings.realitySettings.mldsa65Seed // empty' "$c")"
+  XHTTP_PATH="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.path // empty' "$c")"
+  local net
+  net="$(jq -r '.inbounds[0].streamSettings.network // empty' "$c")"
+  if [[ -z "$PROTOCOL" ]]; then
+    [[ "$net" == "xhttp" ]] && PROTOCOL="xhttp" || PROTOCOL="vision"
   fi
+  [[ -n "$UUID" && -n "$PRIVATE_KEY" && -n "$SHORT_ID" ]] || return 1
 
-  log "Loading existing keys from config..."
-
-  UUID="$(grep -o '"id": "[^"]*"' "$XRAY_CONFIG" | head -n1 | cut -d'"' -f4)"
-  PRIVATE_KEY="$(grep -o '"privateKey": "[^"]*"' "$XRAY_CONFIG" | head -n1 | cut -d'"' -f4)"
-  # shortIds array is multi-line in JSON; grab the value from the line(s) following the key
-  SHORT_ID="$(grep -A2 '"shortIds"' "$XRAY_CONFIG" | grep -oE '"[0-9a-fA-F]+"' | head -n1 | tr -d '"')"
-
-  if [[ -f "$SCRIPT_ROOT/config/xray_public_key" ]]; then
-    PUBLIC_KEY="$(cat "$SCRIPT_ROOT/config/xray_public_key")"
-  elif [[ -n "${PRIVATE_KEY:-}" ]] && command -v "$XRAY_BIN" >/dev/null 2>&1; then
-    log "Public key file not found — deriving from private key..."
-    PUBLIC_KEY="$("$XRAY_BIN" x25519 -i "$PRIVATE_KEY" 2>/dev/null | grep -i 'Password' | awk -F': *' '{print $2}')"
-    if [[ -n "$PUBLIC_KEY" ]]; then
-      save_public_key
-      log "Public key derived and saved for future use."
-    else
-      err "Failed to derive public key from private key."
-      return 1
-    fi
-  else
-    err "Public key file not found: $SCRIPT_ROOT/config/xray_public_key"
-    return 1
+  gen_x25519 -i "$PRIVATE_KEY"
+  PUBLIC_KEY="$X_PUB"
+  ENCRYPTION=""
+  [[ "$DECRYPTION" != "none" ]] && derive_encryption "$DECRYPTION"
+  MLDSA_VERIFY=""
+  [[ -n "$MLDSA_SEED" ]] && generate_mldsa65 -i "$MLDSA_SEED"
+  # Old installs used the guessable path "/xray".
+  if [[ -z "$XHTTP_PATH" || "$XHTTP_PATH" == "/xray" ]]; then
+    XHTTP_PATH="/$(openssl rand -hex 6)"
   fi
-
-  local failed=0
-  [[ -z "$UUID"        ]] && { err "Failed to read UUID from config.";       failed=1; }
-  [[ -z "$PRIVATE_KEY" ]] && { err "Failed to read PrivateKey from config."; failed=1; }
-  [[ -z "$SHORT_ID"    ]] && { err "Failed to read ShortId from config.";    failed=1; }
-  [[ -z "$PUBLIC_KEY"  ]] && { err "Failed to read PublicKey.";              failed=1; }
-  [[ "$failed" -eq 1   ]] && return 1
-
-  export UUID PRIVATE_KEY SHORT_ID PUBLIC_KEY
-
-  log "Keys loaded successfully:"
-  log "  UUID:       $UUID"
-  log "  PublicKey:  $PUBLIC_KEY"
-  log "  PrivateKey: $PRIVATE_KEY"
-  log "  ShortId:    $SHORT_ID"
+  return 0
 }
 
-# ---------------- Save public key for later use ----------------
-save_public_key() {
-  mkdir -p "$SCRIPT_ROOT/config"
-  echo "$PUBLIC_KEY" > "$SCRIPT_ROOT/config/xray_public_key"
-  log "Public key saved to: $SCRIPT_ROOT/config/xray_public_key"
+# ---------------------------------------------------------------- config
+render_config() {
+  local template="$TEMPLATE_DIR/reality-${PROTOCOL}.json.template"
+  [[ -f "$template" ]] || die "Unknown PROTOCOL '$PROTOCOL' (expected vision or xhttp)."
+  local tmp
+  tmp="$(mktemp --suffix=.json)"
+  jq --arg uuid "$UUID" --arg pk "$PRIVATE_KEY" --arg sid "$SHORT_ID" \
+     --arg domain "$DOMAIN" --arg target "$REALITY_BACKEND" --arg dec "$DECRYPTION" \
+     --arg seed "${MLDSA_SEED:-}" --arg path "$XHTTP_PATH" '
+    .inbounds[0].settings.clients[0].id = $uuid
+    | .inbounds[0].settings.decryption = $dec
+    | .inbounds[0].streamSettings.realitySettings.privateKey = $pk
+    | .inbounds[0].streamSettings.realitySettings.shortIds = [$sid]
+    | .inbounds[0].streamSettings.realitySettings.serverNames = [$domain]
+    | .inbounds[0].streamSettings.realitySettings.target = $target
+    | if $seed != "" then .inbounds[0].streamSettings.realitySettings.mldsa65Seed = $seed else . end
+    | if .inbounds[0].streamSettings.network == "xhttp"
+      then .inbounds[0].streamSettings.xhttpSettings.path = $path else . end
+  ' "$template" > "$tmp"
+
+  if ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
+    "$XRAY_BIN" run -test -config "$tmp" 2>&1 | tail -n 15 >&2 || true
+    rm -f "$tmp"
+    die "Generated Xray config failed validation; the existing config was left untouched."
+  fi
+  install -d -m 755 "$(dirname "$XRAY_CONFIG")"
+  install -m 640 -o root -g "$(xray_group)" "$tmp" "$XRAY_CONFIG"
+  rm -f "$tmp"
 }
 
-# ---------------- VLESS link + QR ----------------
-generate_vless_link() {
-  local domain
-  if [[ -n "${DOMAIN:-}" ]]; then
-    domain="$DOMAIN"
-  elif [[ -f "$SCRIPT_ROOT/config/domain" ]]; then
-    domain="$(tr -d '[:space:]' < "$SCRIPT_ROOT/config/domain")"
-  else
-    domain="icetea-shinchan.xyz"
-  fi
-
-  if [[ "$CONFIG_STYLE" == "xhttp" ]]; then
-    VLESS_LINK="vless://${UUID}@${domain}:8500?type=xhttp&encryption=none&path=%2Fxray&security=reality&sni=www.cloudflare.com&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}#Reality-XHTTP-${domain}"
-  else
-    VLESS_LINK="vless://${UUID}@${domain}:443?type=tcp&security=reality&encryption=none&flow=xtls-rprx-vision&fp=chrome&sni=www.cloudflare.com&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}#Reality-TCP-${domain}"
-  fi
-  echo "$VLESS_LINK"
+save_client_info() {
+  ensure_state_dir
+  jq -n --arg domain "$DOMAIN" --arg protocol "$PROTOCOL" --arg uuid "$UUID" \
+        --arg pbk "$PUBLIC_KEY" --arg sid "$SHORT_ID" --arg enc "${ENCRYPTION:-none}" \
+        --arg pqv "${MLDSA_VERIFY:-}" --arg path "$XHTTP_PATH" --arg level "$SECURITY_LEVEL" '{
+      name: ("REALITY-" + $domain), address: $domain, port: 443, protocol: $protocol,
+      uuid: $uuid, sni: $domain, fingerprint: "chrome", public_key: $pbk, short_id: $sid,
+      encryption: $enc, mldsa65_verify: $pqv, xhttp_path: $path, security_level: $level
+    }' > "$CLIENT_INFO.tmp"
+  chmod 600 "$CLIENT_INFO.tmp"
+  mv "$CLIENT_INFO.tmp" "$CLIENT_INFO"
 }
 
-generate_qr_code() {
-  local link="$1"
+build_link() {
+  jq -r '. as $c
+    | ["encryption=" + ($c.encryption | @uri), "security=reality", "sni=" + $c.sni,
+       "fp=" + $c.fingerprint, "pbk=" + $c.public_key, "sid=" + $c.short_id]
+    + (if $c.protocol == "xhttp"
+       then ["type=xhttp", "path=" + ($c.xhttp_path | @uri), "mode=auto"]
+       else ["type=tcp", "flow=xtls-rprx-vision"] end)
+    + (if $c.mldsa65_verify != "" then ["pqv=" + $c.mldsa65_verify] else [] end)
+    | "vless://\($c.uuid)@\($c.address):\($c.port)?" + join("&") + "#" + ($c.name | @uri)
+  ' "$CLIENT_INFO"
+}
 
-  if ! command -v qrencode >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y qrencode
+write_link_and_qr() {
+  local link
+  link="$(build_link)"
+  (umask 077; printf '%s\n' "$link" > "$LINK_FILE")
+  rm -f "$QR_PNG"
+  if qrencode -l L -o "$QR_PNG" "$link" 2>/dev/null; then
+    chmod 600 "$QR_PNG"
   fi
+  # Secrets used to live inside the world-readable git checkout.
+  rm -f "$LEGACY_PUBKEY" "$SCRIPT_DIR/output/xray_reality_qr.png"
+}
 
-  mkdir -p "$SCRIPT_ROOT/output"
-
+show_client() {
+  [[ -f "$LINK_FILE" ]] || die "No client link yet. Run the installer first."
+  local link
+  link="$(head -n1 "$LINK_FILE")"
   echo
-  log "VLESS Reality link:"
+  echo "VLESS link (import into v2rayN / v2rayNG / Shadowrocket / Streisand / Hiddify / Mihomo):"
+  echo
   echo "$link"
   echo
-
-  log "QR Code (terminal):"
-  echo "$link" | qrencode -t ANSIUTF8
-
-  local png="$SCRIPT_ROOT/output/xray_reality_qr.png"
-  qrencode -o "$png" "$link"
-  log "QR Code PNG saved to: $png"
-}
-
-# ---------------- Regenerate QR code only ----------------
-regen_qr_code_only() {
-  log "Regenerating QR code only (keeping existing keys)..."
-  
-  if ! load_existing_keys; then
-    err "Cannot regenerate QR code without existing keys."
-    exit 1
-  fi
-
-  local link
-  link="$(generate_vless_link)"
-  generate_qr_code "$link"
-
-  log "QR code regenerated successfully."
-}
-
-# ---------------- Regenerate all keys ----------------
-regen_all_keys() {
-  log "Regenerating all keys (UUID, PrivateKey, PublicKey, ShortId)..."
-  
-  install_xray
-  open_ports
-  generate_reality_keys
-  save_public_key
-  render_config
-
-  log "Restarting Xray..."
-  systemctl restart xray || err "Systemd restart failed."
-
-  local link
-  link="$(generate_vless_link)"
-  generate_qr_code "$link"
-
-  log "All keys regenerated and Xray restarted."
-}
-
-# ---------------- Main ----------------
-main() {
-  install_xray
-  open_ports
-  generate_reality_keys
-  save_public_key
-  render_config
-
-  log "Restarting Xray..."
-  systemctl restart xray || err "Systemd restart failed."
-
-  local link
-  link="$(generate_vless_link)"
-  generate_qr_code "$link"
-
-  if [[ "$CONFIG_STYLE" == "xhttp" ]]; then
-    log "Xray VLESS+XHTTP+Reality on 8500 is ready. Nginx serves on 443."
+  if (( ${#link} <= 1200 )) && qrencode -t ANSIUTF8 -l L "$link" 2>/dev/null; then
+    :
   else
-    log "Xray VLESS+XTLS-Vision+Reality on 443 is ready."
+    echo "(The link is too long for a terminal QR code - paranoid mode adds a 2.6 KB ML-DSA-65 key."
+    echo " Copy the text above, or download $QR_PNG if it exists.)"
+  fi
+  echo
+}
+
+restart_xray() {
+  systemctl enable xray >/dev/null 2>&1
+  systemctl restart xray
+  sleep 1
+  if ! systemctl is-active --quiet xray; then
+    journalctl -u xray -n 30 --no-pager || true
+    die "Xray failed to start."
   fi
 }
 
-# ------------- Argument parsing --------
+# ---------------------------------------------------------------- main
+require_domain() {
+  [[ -n "${DOMAIN:-}" ]] || die "DOMAIN is not set."
+}
+
+fresh_install() {
+  require_domain
+  install_xray
+  PROTOCOL="${PROTOCOL:-vision}"
+  DECRYPTION=""; ENCRYPTION=""; MLDSA_SEED=""; MLDSA_VERIFY=""
+  generate_core_keys
+  apply_security_level
+  render_config
+  save_client_info
+  write_link_and_qr
+  restart_xray
+  log "Xray VLESS+REALITY ($PROTOCOL, $SECURITY_LEVEL) listening on TCP 443 with NEW keys."
+}
+
+update_keep_keys() {
+  require_domain
+  install_xray
+  if ! load_existing_keys; then
+    warn "No usable existing Xray keys found - generating new ones."
+    fresh_install
+    return
+  fi
+  apply_security_level
+  render_config
+  save_client_info
+  write_link_and_qr
+  restart_xray
+  log "Xray config refreshed ($PROTOCOL, $SECURITY_LEVEL); UUID / REALITY keys preserved."
+}
+
 case "${1:-}" in
-  --regen)
-    regen_qr_code_only
-    ;;
-  --regen-keys)
-    regen_all_keys
-    ;;
-  *)
-    main "$@"
-    ;;
+  --update|--regen) update_keep_keys ;;
+  --regen-keys)     fresh_install ;;
+  --show)           show_client ;;
+  "")               fresh_install ;;
+  *) die "Unknown option: $1" ;;
 esac

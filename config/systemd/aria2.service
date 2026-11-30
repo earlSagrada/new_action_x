@@ -1,13 +1,25 @@
 [Unit]
 Description=aria2c daemon
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+User={{ARIA2_USER}}
+Group={{ARIA2_GROUP}}
 ExecStart=/usr/bin/aria2c --conf-path={{ARIA2_CONF}}
 Restart=on-failure
-User=root
-Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths={{ARIA2_DOWNLOAD_DIR}} {{ARIA2_CONF_DIR}} /var/log/aria2 /var/lib/aria2
 
 [Install]
 WantedBy=multi-user.target

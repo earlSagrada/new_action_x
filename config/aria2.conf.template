@@ -13,13 +13,8 @@ split=16
 max-overall-upload-limit=1024K
 max-upload-limit=100K
 
-## BT configuration
-enable-dht=true
-enable-peer-exchange=false
-listen-port=51413
-bt-seed-unverified=true
-bt-save-metadata=true
-seed-ratio=0
+## BitTorrent
+{{ARIA2_BT_OPTIONS}}
 
 ## Session
 input-file={{ARIA2_CONF_DIR}}/aria2.session

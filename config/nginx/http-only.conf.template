@@ -1,17 +1,16 @@
+# Managed by new_action_x - temporary site used only to obtain the first certificate.
 server {
     listen 80;
-    server_name {{DOMAIN}} {{FILE_SUBDOMAIN}};
+{{LISTEN_V6_80}}
+    server_name {{SERVER_NAMES}};
+    server_tokens off;
 
-    root {{WEBROOT}};
-    index index.html index.htm;
-
-    # ACME HTTP-01 challenge
-    location /.well-known/acme-challenge/ {
+    location ^~ /.well-known/acme-challenge/ {
         root {{WEBROOT}};
+        default_type text/plain;
     }
 
-    # Redirect everything else to HTTPS once cert exists
     location / {
-        return 302 https://$host$request_uri;
+        return 404;
     }
 }

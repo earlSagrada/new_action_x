@@ -1,211 +1,207 @@
 #!/usr/bin/env bash
+# nginx + Let's Encrypt. nginx is the REALITY "self-steal" backend on 127.0.0.1:8443
+# (TCP) and serves HTTP/3 directly on UDP 443.
 set -euo pipefail
 
-# Resolve paths
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_DIR="$(cd "$MODULE_DIR/.." && pwd)"
 source "$SCRIPT_DIR/modules/common.sh"
 
-usage() {
-  cat <<EOF
-Usage: $0 --domain example.com --email you@example.com [--webroot /var/www/example.com/html]
-
-Installs and configures nginx + Let's Encrypt certificate + HTTP/3/QUIC
-for the given domain, using the templates in config/nginx/.
-EOF
-}
+NGINX_SITE="/etc/nginx/sites-available/aria2_suite.conf"
+TLS_SNIPPET="/etc/nginx/snippets/new-action-x-tls.conf"
+PQ_CURVES="X25519MLKEM768:X25519:prime256v1:secp384r1"
+CLASSIC_CURVES="X25519:prime256v1:secp384r1"
 
 parse_args() {
-  # Allow env overrides but default to empty
   DOMAIN="${DOMAIN:-}"
   EMAIL="${EMAIL:-}"
-  WEBROOT="${WEBROOT:-}"
-
+  PROFILE="${PROFILE:-full}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --domain)
-        DOMAIN="$2"
-        shift 2
-        ;;
-      --email)
-        EMAIL="$2"
-        shift 2
-        ;;
-      --webroot)
-        WEBROOT="$2"
-        shift 2
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        err "Unknown option: $1"
-        usage
-        exit 1
-        ;;
+      --domain)  DOMAIN="$2"; shift 2 ;;
+      --email)   EMAIL="$2"; shift 2 ;;
+      --profile) PROFILE="$2"; shift 2 ;;
+      *) die "Unknown option: $1" ;;
     esac
   done
-
-  if [[ -z "$DOMAIN" ]]; then
-    err "DOMAIN is not set. Use --domain or export DOMAIN."
-    exit 1
-  fi
-  if [[ -z "$EMAIL" ]]; then
-    err "EMAIL is not set. Use --email or export EMAIL."
-    exit 1
-  fi
-
-  # Default webroot if not provided
-  if [[ -z "$WEBROOT" ]]; then
-    WEBROOT="/var/www/${DOMAIN}/html"
-  fi
+  [[ -n "$DOMAIN" ]] || die "DOMAIN is not set."
+  WEBROOT="${WEBROOT:-/var/www/${DOMAIN}/html}"
+  FILE_SUBDOMAIN="file.${DOMAIN}"
+  CERT_NAMES=("$DOMAIN")
+  [[ "$PROFILE" == "full" ]] && CERT_NAMES+=("$FILE_SUBDOMAIN")
+  SERVER_NAMES="${CERT_NAMES[*]}"
+  export DOMAIN WEBROOT FILE_SUBDOMAIN SERVER_NAMES
 }
 
-install_nginx_and_certbot() {
-  log "Installing nginx and certbot (if needed)..."
+install_packages() {
+  apt_install nginx certbot openssl
+  rm -f /etc/nginx/sites-enabled/default
+  # Leftover from older releases (never included by any site).
+  rm -f /etc/nginx/snippets/ariang.conf
+}
 
-  if ! command -v nginx >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y nginx
+detect_capabilities() {
+  local v
+  v="$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+  if version_ge "$v" "1.25.1"; then
+    BACKEND_LISTEN_PARAMS="ssl proxy_protocol"
+    HTTP2_DIRECTIVE="    http2 on;"
+  else
+    BACKEND_LISTEN_PARAMS="ssl http2 proxy_protocol"
+    HTTP2_DIRECTIVE=""
   fi
 
-  if ! command -v certbot >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y certbot python3-certbot-nginx
-  fi
+  local has_v6=false
+  [[ -f /proc/net/if_inet6 ]] && has_v6=true
+  LISTEN_V6_80=""
+  $has_v6 && LISTEN_V6_80="    listen [::]:80;"
 
-  # UFW rules
-  if command -v ufw >/dev/null 2>&1; then
-    ufw allow 80/tcp  || true
-    ufw allow 443/tcp || true
-    log "Ensured UFW allows HTTP/HTTPS on 80/443."
+  LISTEN_QUIC_MAIN=""; LISTEN_QUIC_FILE=""; ALT_SVC_HEADER=""
+  if nginx -V 2>&1 | grep -q -- '--with-http_v3_module'; then
+    LISTEN_QUIC_MAIN="    listen 443 quic reuseport;"
+    LISTEN_QUIC_FILE="    listen 443 quic;"
+    if $has_v6; then
+      LISTEN_QUIC_MAIN+=$'\n'"    listen [::]:443 quic reuseport;"
+      LISTEN_QUIC_FILE+=$'\n'"    listen [::]:443 quic;"
+    fi
+    # shellcheck disable=SC2089,SC2090  # literal nginx directive for a template
+    ALT_SVC_HEADER="add_header Alt-Svc 'h3=\":443\"; ma=86400' always;"
+  else
+    log "nginx was built without HTTP/3; serving HTTP/2 only."
   fi
+  # shellcheck disable=SC2090
+  export BACKEND_LISTEN_PARAMS HTTP2_DIRECTIVE LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE ALT_SVC_HEADER REALITY_BACKEND
 }
 
 setup_http_only_site() {
-  local NGINX_SITE="/etc/nginx/sites-available/aria2_suite.conf"
-  local HTTP_TPL="${SCRIPT_DIR}/config/nginx/http-only.conf.template"
-
   mkdir -p "$WEBROOT"
-
-  log "Configuring temporary HTTP-only nginx site for ACME challenge..."
-  # Render http-only template with DOMAIN + WEBROOT (and include file subdomain)
-  # Export FILE_SUBDOMAIN so templates can include file.DOMAIN when needed
-  export FILE_SUBDOMAIN="file.${DOMAIN}"
-  # Render http-only template with DOMAIN + WEBROOT
-  render_template "$HTTP_TPL" "$NGINX_SITE" DOMAIN WEBROOT FILE_SUBDOMAIN
-
+  chmod 755 "$WEBROOT"
+  render_template "${SCRIPT_DIR}/config/nginx/http-only.conf.template" "$NGINX_SITE" \
+    LISTEN_V6_80 SERVER_NAMES WEBROOT
   ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/aria2_suite.conf
-  if [[ -e /etc/nginx/sites-enabled/default ]]; then
-    rm -f /etc/nginx/sites-enabled/default
-  fi
-
-  log "Testing nginx configuration (HTTP-only)..."
-  nginx -t
-  systemctl enable nginx
+  nginx -t -q
+  systemctl enable nginx >/dev/null 2>&1
   systemctl restart nginx
+}
+
+cert_covers_names() {
+  local cert="$1" san n
+  san="$(openssl x509 -noout -ext subjectAltName -in "$cert" 2>/dev/null || true)"
+  for n in "${CERT_NAMES[@]}"; do
+    grep -q "DNS:${n}\(,\|$\)" <<<"$san" || return 1
+  done
+}
+
+cert_key_type() {
+  if openssl x509 -noout -text -in "$1" 2>/dev/null | grep -q 'Public Key Algorithm: rsaEncryption'; then
+    echo rsa
+  else
+    echo ecdsa
+  fi
 }
 
 obtain_or_renew_cert() {
-  local CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
-  CERT_FULLCHAIN="${CERT_DIR}/fullchain.pem"
-  CERT_PRIVKEY="${CERT_DIR}/privkey.pem"
+  CERT_FULLCHAIN="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+  CERT_PRIVKEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
+  export CERT_FULLCHAIN CERT_PRIVKEY
 
-  local SKIP_CERTBOT=false
-  # We will request a certificate that covers both the main domain and file.<domain>
-  local FILE_DOMAIN="file.${DOMAIN}"
+  # ECDSA P-256 by default. Paranoid mode needs a longer chain (>= 3500 bytes) so
+  # REALITY can embed its ML-DSA-65 signature; Let's Encrypt RSA chains are ~4 KB.
+  local key_args=(--key-type ecdsa --elliptic-curve secp256r1) want=ecdsa
+  if [[ "${SECURITY_LEVEL:-standard}" == "paranoid" ]]; then
+    key_args=(--key-type rsa --rsa-key-size 3072); want=rsa
+  fi
 
-  local EXPAND_FLAG=""
-  if [[ -f "$CERT_FULLCHAIN" ]]; then
-    # If certificate is valid for >30 days AND contains the file subdomain, skip renew
-    if openssl x509 -checkend $((30*24*3600)) -noout -in "$CERT_FULLCHAIN"; then
-      if openssl x509 -noout -text -in "$CERT_FULLCHAIN" | grep -q "DNS: ${FILE_DOMAIN}"; then
-        log "Existing certificate for $DOMAIN includes ${FILE_DOMAIN} and is valid for >30 days. Skipping certbot."
-        SKIP_CERTBOT=true
+  local force=()
+  if [[ -f "$CERT_FULLCHAIN" && "$(cert_key_type "$CERT_FULLCHAIN")" != "$want" ]]; then
+    log "Existing certificate key type differs from the selected security level; re-issuing as ${want^^}."
+    force=(--force-renewal)
+  fi
+
+  if [[ ${#force[@]} -eq 0 && -f "$CERT_FULLCHAIN" ]] \
+     && openssl x509 -checkend $((30*24*3600)) -noout -in "$CERT_FULLCHAIN" >/dev/null \
+     && cert_covers_names "$CERT_FULLCHAIN"; then
+    log "Certificate for ${CERT_NAMES[*]} is valid for >30 days; keeping it."
+  else
+    # Only swap to the HTTP-only site for the very first certificate. Afterwards the
+    # live site already serves /.well-known/acme-challenge/ on port 80, and taking
+    # 127.0.0.1:8443 down would break every REALITY connection while certbot runs.
+    [[ -f "$CERT_FULLCHAIN" ]] || setup_http_only_site
+    local args=(certonly --webroot -w "$WEBROOT" --cert-name "$DOMAIN" "${key_args[@]}"
+                --agree-tos --non-interactive --expand)
+    if [[ ${#force[@]} -gt 0 ]]; then args+=("${force[@]}"); else args+=(--keep-until-expiring); fi
+    local n
+    for n in "${CERT_NAMES[@]}"; do args+=(-d "$n"); done
+    if [[ -n "${EMAIL:-}" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
+    log "Requesting Let's Encrypt certificate (${want^^}) for ${CERT_NAMES[*]}..."
+    mkdir -p "$WEBROOT"
+    if ! certbot "${args[@]}"; then
+      if [[ -f "$CERT_FULLCHAIN" ]] && openssl x509 -checkend 0 -noout -in "$CERT_FULLCHAIN" >/dev/null; then
+        record_warning "Certificate request failed; keeping the existing (still valid) certificate. Re-run --update later."
       else
-        # Cert is valid but doesn't include the file subdomain — we'll expand the existing certificate
-        log "Existing certificate valid but does not include ${FILE_DOMAIN}; will expand the certificate to include both names."
-        EXPAND_FLAG="--expand"
-      fi
-    else
-      # Cert exists but will expire — if it doesn't include the file subdomain we'll expand it
-      if openssl x509 -noout -text -in "$CERT_FULLCHAIN" | grep -q "DNS: ${FILE_DOMAIN}"; then
-        log "Existing certificate for $DOMAIN will expire soon but already contains ${FILE_DOMAIN}. Will renew as usual."
-      else
-        log "Existing certificate for $DOMAIN will expire soon and does not include ${FILE_DOMAIN}; will request a certificate including both names."
-        EXPAND_FLAG="--expand"
+        die "certbot failed and no valid certificate exists. Check DNS for ${CERT_NAMES[*]} and port 80."
       fi
     fi
   fi
+  [[ -f "$CERT_FULLCHAIN" && -f "$CERT_PRIVKEY" ]] || die "Certificate files not found after certbot run."
 
-  if [[ "$SKIP_CERTBOT" != true ]]; then
-    log "Requesting/renewing Let's Encrypt certificate for $DOMAIN and file.$DOMAIN ..."
-    certbot certonly \
-      --webroot -w "$WEBROOT" \
-      -d "$DOMAIN" \
-      -d "$FILE_DOMAIN" \
-      $EXPAND_FLAG \
-      --email "$EMAIL" \
-      --agree-tos --non-interactive \
-      --rsa-key-size 4096 \
-      --keep-until-expiring
-  fi
-
-  if [[ ! -f "$CERT_FULLCHAIN" || ! -f "$CERT_PRIVKEY" ]]; then
-    err "Certificate files not found in $CERT_DIR after certbot run."
-    exit 1
-  fi
+  # Renewals happen via certbot.timer; nginx must reload to pick up the new cert.
+  install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+  cat > /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh <<'EOF'
+#!/bin/sh
+systemctl reload nginx
+EOF
+  chmod 755 /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh
+  systemctl enable --now certbot.timer >/dev/null 2>&1 || true
 }
 
-configure_quic_site() {
-  local NGINX_SITE="/etc/nginx/sites-available/aria2_suite.conf"
-  local QUIC_TPL="${SCRIPT_DIR}/config/nginx/quic.conf.template"
-  local INDEX_TPL="${SCRIPT_DIR}/config/nginx/index.html.template"
-  local INDEX_FILE="${WEBROOT}/index.html"
+render_tls_snippet() {
+  SSL_ECDH_CURVE="$1"
+  export SSL_ECDH_CURVE
+  mkdir -p /etc/nginx/snippets
+  render_template "${SCRIPT_DIR}/config/nginx/tls-params.conf.template" "$TLS_SNIPPET" \
+    CERT_FULLCHAIN CERT_PRIVKEY SSL_ECDH_CURVE ALT_SVC_HEADER
+}
 
-  log "Rendering final QUIC/HTTP3 nginx site for $DOMAIN..."
-
-  # Ensure variables are exported so render_template can see them
-  export DOMAIN WEBROOT CERT_FULLCHAIN CERT_PRIVKEY
-  export FILE_SUBDOMAIN="file.${DOMAIN}"
-
-  render_template "$QUIC_TPL" "$NGINX_SITE" \
-    DOMAIN WEBROOT CERT_FULLCHAIN CERT_PRIVKEY FILE_SUBDOMAIN
-
-  # Sanity check: ensure no unsubstituted template tokens remain in the generated file
-  if grep -q "{{" "$NGINX_SITE"; then
-    err "Rendered nginx site contains unsubstituted template tokens ({{...}}). Aborting to avoid writing invalid nginx config: $NGINX_SITE"
-    exit 1
+configure_final_site() {
+  ARIA2_LOCATIONS=""
+  FILE_SERVER_BLOCK=""
+  if [[ "$PROFILE" == "full" ]]; then
+    ARIA2_LOCATIONS="$(<"${SCRIPT_DIR}/config/nginx/site-aria2-locations.conf.template")"
+    FILE_SERVER_BLOCK="$(<"${SCRIPT_DIR}/config/nginx/site-file.conf.template")"
   fi
+  export ARIA2_LOCATIONS FILE_SERVER_BLOCK
 
+  # Block variables first so their own {{VARS}} get substituted afterwards.
+  render_template "${SCRIPT_DIR}/config/nginx/site.conf.template" "$NGINX_SITE" \
+    ARIA2_LOCATIONS FILE_SERVER_BLOCK LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
+    HTTP2_DIRECTIVE BACKEND_LISTEN_PARAMS REALITY_BACKEND SERVER_NAMES DOMAIN FILE_SUBDOMAIN WEBROOT
+  if grep -q "{{" "$NGINX_SITE"; then
+    die "Rendered nginx site still contains {{...}} tokens: $NGINX_SITE"
+  fi
   ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/aria2_suite.conf
 
-  log "Generating default index.html from template..."
-  render_template "$INDEX_TPL" "$INDEX_FILE" DOMAIN
+  render_template "${SCRIPT_DIR}/config/nginx/index.html.template" "$WEBROOT/index.html" DOMAIN
+  chmod 644 "$WEBROOT/index.html"
 
-  log "Testing final nginx configuration..."
-  nginx -t
-  systemctl restart nginx
-
-  log "Nginx with TLS + HTTP/3/QUIC configured for $DOMAIN (listening on 0.0.0.0:443)."
-
-  # Check whether FileBrowser service is reachable locally — helpful information
-  if command -v curl >/dev/null 2>&1; then
-    if curl -s --max-time 5 http://127.0.0.1:8080/ >/dev/null 2>&1; then
-      log "FileBrowser appears reachable on 127.0.0.1:8080 — it will be proxied at https://file.${DOMAIN}/"
-    else
-      log "FileBrowser is not responding on 127.0.0.1:8080: nginx will still be configured for https://file.${DOMAIN}/ — make sure filebrowser service is running."
-    fi
+  render_tls_snippet "$PQ_CURVES"
+  if nginx -t -q 2>/dev/null; then
+    log "TLS key exchange: hybrid post-quantum X25519MLKEM768 enabled."
+  else
+    render_tls_snippet "$CLASSIC_CURVES"
+    nginx -t -q || die "nginx configuration test failed."
+    record_warning "nginx's OpenSSL lacks ML-KEM (needs OpenSSL >= 3.5): website uses classical X25519. The proxy itself (Xray) is still post-quantum."
   fi
+  systemctl restart nginx
+  log "nginx ready: TLS backend on ${REALITY_BACKEND} (PROXY protocol), HTTP/3 on UDP 443."
 }
 
 main() {
   parse_args "$@"
-  install_nginx_and_certbot
-  setup_http_only_site
+  install_packages
+  detect_capabilities
   obtain_or_renew_cert
-  configure_quic_site
+  configure_final_site
 }
 
 main "$@"

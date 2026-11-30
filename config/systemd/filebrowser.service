@@ -1,13 +1,25 @@
 [Unit]
 Description=FileBrowser
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+User=www-data
+Group=www-data
 ExecStart=/usr/local/bin/filebrowser -c {{FILEBROWSER_CONF}}
 Restart=on-failure
-User=root
-Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths={{FILEBROWSER_DB_DIR}} {{DOWNLOAD_DIR}} {{FILEBROWSER_LOG}}
 
 [Install]
 WantedBy=multi-user.target

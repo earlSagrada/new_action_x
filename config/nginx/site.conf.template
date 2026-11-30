@@ -1,0 +1,41 @@
+# Managed by new_action_x - regenerated on every install/update.
+#
+# Layout ("REALITY self-steal"):
+#   TCP 443  -> Xray REALITY. Proxy clients are served by Xray; every other TLS
+#               connection (browsers, probes) is forwarded here with PROXY protocol.
+#   127.0.0.1:8443 -> this nginx (real Let's Encrypt cert for {{DOMAIN}}).
+#   UDP 443  -> this nginx directly (HTTP/3).
+
+server {
+    listen 80;
+{{LISTEN_V6_80}}
+    server_name {{SERVER_NAMES}};
+    server_tokens off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root {{WEBROOT}};
+        default_type text/plain;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen {{REALITY_BACKEND}} {{BACKEND_LISTEN_PARAMS}};
+{{LISTEN_QUIC_MAIN}}
+{{HTTP2_DIRECTIVE}}
+    server_name {{DOMAIN}};
+
+    include /etc/nginx/snippets/new-action-x-tls.conf;
+
+    root {{WEBROOT}};
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+{{ARIA2_LOCATIONS}}
+}
+{{FILE_SERVER_BLOCK}}
