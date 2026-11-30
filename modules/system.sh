@@ -115,11 +115,25 @@ harden_ssh() {
   fi
   systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
 
-  # Verify the effective values; another config file may still override them.
+  # Verify the effective values. Directives in sshd_config ABOVE its Include line (some
+  # cloud images put "PermitRootLogin yes" there) still win, so patch those in place.
   local eff
   eff="$(sshd -T 2>/dev/null || true)"
-  if ! grep -qx 'passwordauthentication no' <<<"$eff" || grep -qx 'permitrootlogin yes' <<<"$eff"; then
-    record_warning "SSH settings overridden by: $(grep -rliE '^\s*(PasswordAuthentication|PermitRootLogin)\s+yes' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | grep -v "$f" | tr '\n' ' ')"
+  if grep -qx 'permitrootlogin yes' <<<"$eff" || ! grep -qx 'passwordauthentication no' <<<"$eff"; then
+    cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.new-action-x.bak
+    sed -i -E -e 's/^([[:space:]]*)PermitRootLogin[[:space:]]+yes([[:space:]]*(#.*)?)$/\1PermitRootLogin prohibit-password\2/I' \
+              -e 's/^([[:space:]]*)PasswordAuthentication[[:space:]]+yes([[:space:]]*(#.*)?)$/\1PasswordAuthentication no\2/I' \
+              /etc/ssh/sshd_config
+    if sshd -t 2>/dev/null; then
+      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      log "Patched 'yes' overrides in /etc/ssh/sshd_config (backup: sshd_config.new-action-x.bak)."
+    else
+      mv /etc/ssh/sshd_config.new-action-x.bak /etc/ssh/sshd_config
+    fi
+    eff="$(sshd -T 2>/dev/null || true)"
+  fi
+  if grep -qx 'permitrootlogin yes' <<<"$eff" || ! grep -qx 'passwordauthentication no' <<<"$eff"; then
+    record_warning "SSH still allows: $(grep -E '^(permitrootlogin|passwordauthentication) ' <<<"$eff" | tr '\n' ' ')- check /etc/ssh/sshd_config and sshd_config.d/."
   else
     log "SSH: password login disabled (keys only); root login $(awk '$1=="permitrootlogin"{print $2}' <<<"$eff")."
   fi
