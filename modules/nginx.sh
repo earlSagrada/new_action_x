@@ -200,6 +200,15 @@ main() {
   parse_args "$@"
   install_packages
   detect_capabilities
+  # With an existing certificate, switch to the new site first: it serves
+  # /.well-known/acme-challenge/ on port 80 for every name, whereas older layouts
+  # proxied file.<domain> entirely to FileBrowser and broke HTTP-01 validation.
+  if [[ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]]; then
+    CERT_FULLCHAIN="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+    CERT_PRIVKEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
+    export CERT_FULLCHAIN CERT_PRIVKEY
+    configure_final_site
+  fi
   obtain_or_renew_cert
   configure_final_site
 }

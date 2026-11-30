@@ -329,7 +329,7 @@ run_install() {
   local xray_mode="$1" with_xray="${2:-true}"
   STEP_N=4
   [[ "$PROFILE" == "full" ]] && STEP_N=$((STEP_N + 3))
-  [[ "$with_xray" == "true" ]] || STEP_N=$((STEP_N - 1))
+  [[ "$with_xray" == "true" ]] && STEP_N=$((STEP_N + 1))
 
   step "System hardening (kernel, updates, firewall, SSH)" module system.sh
   step "nginx + Let's Encrypt certificate" module nginx.sh
