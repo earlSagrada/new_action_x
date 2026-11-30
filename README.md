@@ -141,6 +141,9 @@ Scripts live in `modules/` (one per component, all idempotent) and are orchestra
 `modules/preflight.sh` are sourced. Run `shellcheck -x install.sh modules/*.sh bin/*.sh`
 before committing. Set `NAX_PLAIN_UI=1` to force plain prompts.
 
+Design principles, lessons learnt and history: [docs/notes/](docs/notes/) (start with
+[2026-11-30-security-hardening.md](docs/notes/2026-11-30-security-hardening.md)).
+
 ## Licence
 
 MIT

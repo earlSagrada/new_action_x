@@ -11,3 +11,6 @@
 output/
 config/xray_public_key
 config/domain
+
+# personal notes / cheat sheets (never committed)
+*.local.md
