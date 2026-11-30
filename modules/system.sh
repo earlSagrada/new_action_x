@@ -90,26 +90,38 @@ harden_ssh() {
     record_warning "SSH key-only login NOT enabled: sshd_config has no sshd_config.d Include."
     return 0
   fi
-  local f=/etc/ssh/sshd_config.d/10-new-action-x.conf
+  # sshd keeps the FIRST value it reads and drop-ins load in name order, so use 00-
+  # to beat cloud-image files such as Vultr's 01-permitrootlogin.conf.
+  local f=/etc/ssh/sshd_config.d/00-new-action-x.conf
+  rm -f /etc/ssh/sshd_config.d/10-new-action-x.conf "$f"
+  local root_login
+  root_login="$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}' || true)"
   {
     echo "# Managed by new_action_x: key-only authentication."
     echo "PasswordAuthentication no"
     echo "KbdInteractiveAuthentication no"
     echo "PermitEmptyPasswords no"
     echo "MaxAuthTries 4"
-    # Drop-ins are read first and the first value wins, so only tighten root login
-    # when it is currently fully open; never loosen an admin's "PermitRootLogin no".
-    if [[ "$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')" == "yes" ]]; then
+    # Only tighten root login when it is fully open; never loosen "PermitRootLogin no".
+    if [[ "$root_login" == "yes" ]]; then
       echo "PermitRootLogin prohibit-password"
     fi
   } > "$f"
   chmod 644 "$f"
-  if sshd -t 2>/dev/null; then
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-    log "SSH: password login disabled (keys only)."
-  else
+  if ! sshd -t 2>/dev/null; then
     rm -f "$f"
     record_warning "SSH hardening reverted: sshd -t rejected the config."
+    return 0
+  fi
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+
+  # Verify the effective values; another config file may still override them.
+  local eff
+  eff="$(sshd -T 2>/dev/null || true)"
+  if ! grep -qx 'passwordauthentication no' <<<"$eff" || grep -qx 'permitrootlogin yes' <<<"$eff"; then
+    record_warning "SSH settings overridden by: $(grep -rliE '^\s*(PasswordAuthentication|PermitRootLogin)\s+yes' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | grep -v "$f" | tr '\n' ' ')"
+  else
+    log "SSH: password login disabled (keys only); root login $(awk '$1=="permitrootlogin"{print $2}' <<<"$eff")."
   fi
 }
 
