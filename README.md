@@ -59,7 +59,8 @@ browser ─UDP 443──▶ │ nginx HTTP/3 ─▶ website · /ariang · /jsonr
 | Firewall | ufw default-deny; allows only SSH (auto-detected ports), 80/tcp, 443/tcp, 443/udp. |
 | SSH | Optional key-only login (offered only if a key is installed, validated with `sshd -t`). |
 | fail2ban | `sshd`, `nginx-probe` (scanner URLs only), `recidive`. No REALITY jail on purpose. |
-| Services | Xray runs as `xray`, aria2/FileBrowser as `www-data`, all with systemd sandboxing. Xray blocks private/loopback destinations and BitTorrent. |
+| Services | Xray runs as `xray`, aria2/FileBrowser as `www-data`, all with systemd sandboxing. Xray blocks private/loopback destinations (also when reached via a domain name) and BitTorrent. |
+| Egress | One consistent exit address (IPv4 preferred, IPv6 only as fallback); server-side DNS via DoH (1.1.1.1 / 8.8.8.8). Client-side WebRTC/DNS/fingerprint advice: [docs/client-privacy.md](docs/client-privacy.md). |
 | Secrets | Stored root-only in `/etc/new_action_x/` (never in the git checkout or the log). FileBrowser gets a random 20-char admin password. Xray access log is off. |
 | Supply chain | Xray via the official installer (SHA-256 verified), FileBrowser release verified against its checksum file. |
 

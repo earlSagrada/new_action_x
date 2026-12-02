@@ -196,3 +196,27 @@ Yes, re-import the link: `--show` prints it, and the PNG is at `/etc/new_action_
 - Delete `/root/nax-backup/` on the VPS after a few weeks of stable operation.
 - Consider a non-root sudo admin user, and an optional `AllowUsers` setting.
 - Optionally offer subscription/JSON exports for clients that cannot import 2.9 KB paranoid links.
+
+---
+
+## 11. Follow-up 2026-12-02: leak checks with who/egress/ipqs.1ms.dog
+
+The maintainer saw WebRTC leak, IP leak, "environment tampered" and "fingerprint browser traces" in Firefox.
+
+**Server-side changes** (both Xray templates):
+
+| Change | Effect |
+|--------|--------|
+| `freedom.settings.domainStrategy = "UseIPv4v6"` | One consistent exit IP. Previously, dual-stack sites saw the VPS IPv6 while IPv4-only sites saw the IPv4, so egress checkers listed several exits. |
+| `dns.servers = https+local://1.1.1.1, 8.8.8.8, localhost` | The DNS resolver location matches the exit location, and the provider's resolver no longer sees the queries. |
+| `routing.domainStrategy = "IPIfNonMatch"` | **Security fix.** With `AsIs`, a domain that resolves to a private address (e.g. `127.0.0.1.nip.io`) skipped the IP block rules. Verified locally: the old config returned HTTP 200 from a 127.0.0.1 service; the new config blocks it. On the server this could have exposed aria2 (6800) and FileBrowser (8080) to proxy users. |
+
+**Client-side causes and fixes** are documented in [docs/client-privacy.md](../client-privacy.md), in Chinese.
+In summary:
+- WebRTC and IP leaks come from STUN over UDP bypassing the "system proxy". Fix with v2rayN TUN mode (with IPv6 enabled and Global routing) and/or the Firefox `media.peerconnection.ice.*` settings.
+- "Tampered" and "fingerprint traces" come from resistFingerprinting, fingerprinting protection, strict ETP or anti-fingerprint extensions. Choose a plain Firefox to blend in, or Mullvad/Tor Browser for anonymity; do not stack spoofing extensions.
+- Timezone/language mismatch, datacenter IP, TCP fingerprint and RTT are inherent "proxy signals", not leaks. The only natural timezone fix is a VPS region in the user's own timezone.
+
+**Lessons**
+- Test SSRF-by-domain with DoH-resolved names. Home routers (e.g. FritzBox) have DNS-rebind protection, which makes `*.nip.io` look blocked even when the proxy is vulnerable.
+- Detection sites mix real leaks and mere fingerprint signals; classify each finding before "fixing" it.
