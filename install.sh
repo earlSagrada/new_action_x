@@ -78,7 +78,7 @@ Options:
   --domain NAME       Domain pointing to this server (DNS only / grey cloud)
   --email ADDR        Let's Encrypt expiry notices (optional)
   --protocol P        vision (default, recommended) | xhttp
-  --paranoid          + VLESS ML-KEM-768 encryption + ML-DSA-65 REALITY signatures
+  --paranoid          + post-quantum authentication: VLESS ML-KEM-768 encryption + ML-DSA-65 REALITY signatures
   --standard          Hybrid post-quantum TLS only (default)
   --ssh-keys-only     Disable SSH password login (only if a key is installed)
   --no-firewall       Do not configure ufw
@@ -183,10 +183,12 @@ ask_protocol() {
 
 ask_security() {
   SECURITY_LEVEL="$(ui_menu "Encryption level" "Standard already uses hybrid post-quantum key exchange
-(X25519 + ML-KEM-768): it stays secure as long as EITHER algorithm holds." \
+(X25519 + ML-KEM-768), but server authentication is X25519 only.
+Paranoid adds post-quantum authentication (recommended since the Dec 2026
+NSA advisory against 256-bit elliptic curves)." \
     "${SECURITY_LEVEL:-standard}" \
     standard "Standard - hybrid PQ TLS; works with every modern client" \
-    paranoid "Paranoid - + VLESS ML-KEM encryption + ML-DSA-65 (new clients, no QR)")" || cancelled
+    paranoid "Paranoid - + ML-KEM-768 VLESS encryption/auth + ML-DSA-65 (new clients, no QR)")" || cancelled
 }
 
 ask_ssh() {
@@ -230,7 +232,7 @@ describe_plan() {
   local names="$DOMAIN"
   [[ "$PROFILE" == "full" ]] && names+=" + file.$DOMAIN"
   local sec="Standard (hybrid post-quantum TLS)"
-  [[ "$SECURITY_LEVEL" == "paranoid" ]] && sec="Paranoid (+ ML-KEM VLESS encryption, ML-DSA-65)"
+  [[ "$SECURITY_LEVEL" == "paranoid" ]] && sec="Paranoid (+ ML-KEM-768 VLESS encryption/auth, ML-DSA-65)"
   local ssh="unchanged"
   [[ "${SSH_KEYS_ONLY:-false}" == "true" ]] && ssh="keys only (password login off)"
   cat <<EOF

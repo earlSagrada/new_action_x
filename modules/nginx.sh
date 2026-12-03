@@ -9,8 +9,11 @@ source "$SCRIPT_DIR/modules/common.sh"
 
 NGINX_SITE="/etc/nginx/sites-available/aria2_suite.conf"
 TLS_SNIPPET="/etc/nginx/snippets/new-action-x-tls.conf"
-PQ_CURVES="X25519MLKEM768:X25519:prime256v1:secp384r1"
-CLASSIC_CURVES="X25519:prime256v1:secp384r1"
+# OpenSSL >= 3.5 group tuples ("/"): the server prefers an earlier tuple even if that costs
+# a HelloRetryRequest. Hybrid PQ first; classical-only clients get P-384 when they support
+# it (256-bit curves are deprecated by the Dec 2026 NSA advisory) and X25519/P-256 last.
+PQ_CURVES="X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768/secp384r1/X25519:prime256v1"
+CLASSIC_CURVES="secp384r1:X25519:prime256v1"
 
 parse_args() {
   DOMAIN="${DOMAIN:-}"
@@ -93,8 +96,12 @@ cert_covers_names() {
 }
 
 cert_key_type() {
-  if openssl x509 -noout -text -in "$1" 2>/dev/null | grep -q 'Public Key Algorithm: rsaEncryption'; then
+  local text
+  text="$(openssl x509 -noout -text -in "$1" 2>/dev/null || true)"
+  if grep -q 'Public Key Algorithm: rsaEncryption' <<<"$text"; then
     echo rsa
+  elif grep -qE 'NIST CURVE: P-384|ASN1 OID: secp384r1' <<<"$text"; then
+    echo ecdsa384
   else
     echo ecdsa
   fi
@@ -105,9 +112,10 @@ obtain_or_renew_cert() {
   CERT_PRIVKEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
   export CERT_FULLCHAIN CERT_PRIVKEY
 
-  # ECDSA P-256 by default. Paranoid mode needs a longer chain (>= 3500 bytes) so
-  # REALITY can embed its ML-DSA-65 signature; Let's Encrypt RSA chains are ~4 KB.
-  local key_args=(--key-type ecdsa --elliptic-curve secp256r1) want=ecdsa
+  # ECDSA P-384 by default (the NSA's stopgap until ML-DSA certificates exist; 256-bit
+  # curves are suspected weak since Dec 2026). Paranoid mode needs a longer chain (>= 3500 bytes) so REALITY can
+  # embed its ML-DSA-65 signature; Let's Encrypt RSA chains are ~4 KB.
+  local key_args=(--key-type ecdsa --elliptic-curve secp384r1) want=ecdsa384
   if [[ "${SECURITY_LEVEL:-standard}" == "paranoid" ]]; then
     key_args=(--key-type rsa --rsa-key-size 3072); want=rsa
   fi
@@ -190,7 +198,7 @@ configure_final_site() {
   else
     render_tls_snippet "$CLASSIC_CURVES"
     nginx -t -q || die "nginx configuration test failed."
-    record_warning "nginx's OpenSSL lacks ML-KEM (needs OpenSSL >= 3.5): website uses classical X25519. The proxy itself (Xray) is still post-quantum."
+    record_warning "nginx's OpenSSL lacks ML-KEM (needs OpenSSL >= 3.5): website uses classical P-384/X25519. The proxy itself (Xray) is still post-quantum."
   fi
   systemctl restart nginx
   log "nginx ready: TLS backend on ${REALITY_BACKEND} (PROXY protocol), HTTP/3 on UDP 443."

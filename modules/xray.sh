@@ -78,24 +78,41 @@ generate_core_keys() {
 }
 
 # VLESS Encryption (mlkem768x25519plus): ephemeral hybrid ML-KEM-768 + X25519 key exchange
-# inside the REALITY tunnel. X25519 authentication is chosen on purpose: the ephemeral
-# exchange is already post-quantum, and a short key keeps links/QR codes usable.
+# inside the REALITY tunnel, authenticated with ML-KEM-768 (the post-quantum variant of
+# `xray vlessenc`). X25519 authentication was dropped after the Dec 2026 NSA advisory
+# that singles out 256-bit curves; REALITY still authenticates with X25519 as well, so
+# server authentication stays hybrid across the two layers.
 generate_vless_encryption() {
   local out
-  out="$("$XRAY_BIN" vlessenc)"
+  out="$("$XRAY_BIN" vlessenc | awk '/^Authentication: ML-KEM-768/{f=1} f')"
   DECRYPTION="$(grep -m1 '"decryption"' <<<"$out" | sed -E 's/.*"decryption": *"([^"]+)".*/\1/')"
   ENCRYPTION="$(grep -m1 '"encryption"' <<<"$out" | sed -E 's/.*"encryption": *"([^"]+)".*/\1/')"
-  [[ "$DECRYPTION" == mlkem768x25519plus.* && "$ENCRYPTION" == mlkem768x25519plus.* ]] \
-    || die "Could not parse 'xray vlessenc' output."
+  if [[ "$DECRYPTION" != mlkem768x25519plus.* || "$ENCRYPTION" != mlkem768x25519plus.* ]] \
+     || ! vless_auth_is_mlkem "$DECRYPTION"; then
+    die "Could not parse the ML-KEM-768 pair from 'xray vlessenc' output."
+  fi
 }
 
-# Client "encryption" from server "decryption" (X25519 auth: last field is the private key).
+# The last block of "decryption" is the auth key: an 86-char ML-KEM-768 seed or a
+# 43-char X25519 private key.
+vless_auth_is_mlkem() {
+  local key="${1##*.}"
+  (( ${#key} == 86 ))
+}
+
+# Client "encryption" from server "decryption" (client padding stays at the default).
 derive_encryption() {
-  local dec="$1" key prefix
+  local dec="$1" key prefix client
   key="${dec##*.}"
   prefix="$(cut -d. -f1-2 <<<"$dec")"
-  gen_x25519 -i "$key"
-  ENCRYPTION="${prefix}.0rtt.${X_PUB}"
+  if vless_auth_is_mlkem "$dec"; then
+    client="$("$XRAY_BIN" mlkem768 -i "$key" | awk -F': *' '/^Client/{print $2}')"
+    [[ -n "$client" ]] || die "Could not parse 'xray mlkem768' output."
+  else
+    gen_x25519 -i "$key"
+    client="$X_PUB"
+  fi
+  ENCRYPTION="${prefix}.0rtt.${client}"
 }
 
 generate_mldsa65() {
@@ -126,6 +143,9 @@ apply_security_level() {
   if [[ "$SECURITY_LEVEL" == "paranoid" ]]; then
     if [[ -z "${DECRYPTION:-}" || "$DECRYPTION" == "none" ]]; then
       generate_vless_encryption
+    elif ! vless_auth_is_mlkem "$DECRYPTION"; then
+      generate_vless_encryption
+      record_warning "VLESS Encryption authentication upgraded from X25519 to post-quantum ML-KEM-768. Every client must re-import the new link (new-action-x --show)."
     elif [[ -z "${ENCRYPTION:-}" || "$ENCRYPTION" == "none" ]]; then
       derive_encryption "$DECRYPTION"
     fi
@@ -253,7 +273,7 @@ show_client() {
   if (( ${#link} <= 1200 )) && qrencode -t ANSIUTF8 -l L "$link" 2>/dev/null; then
     :
   else
-    echo "(The link is too long for a terminal QR code - paranoid mode adds a 2.6 KB ML-DSA-65 key."
+    echo "(The link is too long for a terminal QR code - paranoid mode adds a 1.6 KB ML-KEM-768 and a 2.6 KB ML-DSA-65 key."
     echo " Copy the text above, or download $QR_PNG if it exists.)"
   fi
   echo

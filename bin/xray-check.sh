@@ -100,7 +100,15 @@ else
   if grep -q '^ip=' <<<"$trace"; then
     ok "proxy works: exit IP $(grep '^ip=' <<<"$trace" | cut -d= -f2)"
     $QUIET || echo "        outer TLS: uTLS 'chrome' fingerprint offers hybrid X25519MLKEM768 (post-quantum)"
-    [[ "$(jq -r .encryption "$CLIENT_INFO")" != "none" ]] && ok "inner VLESS Encryption: mlkem768x25519plus"
+    enc="$(jq -r .encryption "$CLIENT_INFO")"
+    enc_key="${enc##*.}"
+    if [[ "$enc" != "none" ]]; then
+      if (( ${#enc_key} > 100 )); then
+        ok "inner VLESS Encryption: mlkem768x25519plus, ML-KEM-768 (post-quantum) authentication"
+      else
+        note "inner VLESS Encryption uses X25519 authentication - run 'new-action-x --update' to upgrade to ML-KEM-768"
+      fi
+    fi
     [[ "$(jq -r .mldsa65_verify "$CLIENT_INFO")" != "" ]] && ok "REALITY ML-DSA-65 signature verified"
   else
     bad "proxy request through a local test client failed"

@@ -220,3 +220,49 @@ In summary:
 **Lessons**
 - Test SSRF-by-domain with DoH-resolved names. Home routers (e.g. FritzBox) have DNS-rebind protection, which makes `*.nip.io` look blocked even when the proxy is vulnerable.
 - Detection sites mix real leaks and mere fingerprint signals; classify each finding before "fixing" it.
+
+---
+
+## 12. Follow-up 2026-12-03: NSA advisory, move off 256-bit curves
+
+**News (2026-11-30 to 12-03)**
+- Anthropic published four lattice papers. One is a *quantum* algorithm exploiting structured-lattice algebra. CIRG (<https://cirg.org/statements/1/>) found it needs far more compute than existing attacks at ML-KEM/ML-DSA parameters, so they remain sound.
+- On 12-01 the NSA, CISA and ONCD reported undisclosed AI-found advances against "some cryptography currently in use" and urged an immediate move to PQC. The NSA advisory (CSA "Immediate Actions Push Toward PQC") asks to inventory "elliptic curves other than P-384 or P-521, EdDSA, pairing-based crypto"; it does **not** list RSA, and allows RSA-3072 or P-384 roots as a stopgap.
+- Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI and Oracle published a joint statement backing it. Filippo Valsorda reads it as "256-bit ECC (P-256, X25519, Ed25519) is likely broken or much weaker, probably by a classical attack". This is an interpretation, not an official statement.
+
+**Threat model for this stack, if X25519 falls (classically)**
+- Confidentiality is still fine: the outer REALITY TLS (X25519MLKEM768) and the inner VLESS Encryption (mlkem768x25519plus) are both hybrid.
+- Server authentication was the weak spot. REALITY auth is X25519. In paranoid mode, ML-DSA-65 is added, but the inner VLESS Encryption was **X25519-authenticated** (the §4 decision, which assumed only a lattice risk).
+
+**Changes**
+
+| File | Change |
+|------|--------|
+| `modules/xray.sh` | Paranoid mode takes the **ML-KEM-768-authenticated** pair from `xray vlessenc`. `vless_auth_is_mlkem` tells key types apart by the last block's length (86-char seed vs 43-char X25519 key). `derive_encryption` handles both (`xray mlkem768 -i <seed>`). On `--update`, an X25519-authenticated install is upgraded automatically, with a "re-import the link" warning. UUID, REALITY keys and the ML-DSA seed are kept. |
+| `modules/nginx.sh` | Groups use OpenSSL 3.5 tuples: `X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768/secp384r1/X25519:prime256v1`. Standard mode now uses an **ECDSA P-384** certificate (was P-256). `cert_key_type` distinguishes `ecdsa384`, so P-256 certificates are re-issued. Paranoid mode still uses RSA-3072. |
+| `bin/xray-check.sh` | Reports the VLESS auth type; WARN if still X25519. |
+| `install.sh`, `README.md` | Wording; paranoid is recommended. |
+
+**Result:** server authentication is hybrid across layers (REALITY X25519 + VLESS ML-KEM-768 + ML-DSA-65). Paranoid links grow to ~4.5 KB.
+
+**Verified on the VPS**
+- An isolated copy in `/tmp`, run on port 24443, covered:
+  - the derived client key matching `vlessenc`;
+  - migration of a copy of the live config;
+  - idempotent `--update`;
+  - a real end-to-end proxy request;
+  - wrong ML-KEM key → rejected.
+- A temporary nginx on `127.0.0.1:18443` covered the group negotiation:
+  - PQ clients → `X25519MLKEM768` / `SecP384r1MLKEM1024`;
+  - `X25519:secp384r1` clients → P-384 (via HRR);
+  - X25519-only and P-256-only clients still connect.
+- shellcheck passed on the changed scripts.
+
+**Pitfalls**
+- `${#var##*.}` is a bash "bad substitution"; assign `${var##*.}` to a variable first.
+- In test harnesses with `set -eo pipefail`, `cmd_expected_to_fail | grep` aborts the script and skips cleanup. Restore state with a `trap`, or append `|| true`.
+
+**Not changed (reasons)**
+- **REALITY's own X25519 key.** Xray has no PQ alternative; ML-DSA-65 covers it.
+- **Client `0rtt`.** Tickets come from a PQ handshake and live ≤ 600 s; `1rtt` would add a round trip to every connection.
+- **SSH.** OpenSSH 10.2 already defaults to `mlkem768x25519-sha256` KEX. PQ host/user keys (`ssh-mldsa44-ed25519`) need OpenSSH 10.6.

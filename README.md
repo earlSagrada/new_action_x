@@ -52,8 +52,8 @@ browser ─UDP 443──▶ │ nginx HTTP/3 ─▶ website · /ariang · /jsonr
 | Area | What the installer does |
 |------|-------------------------|
 | Proxy crypto (standard) | REALITY TLS 1.3 with **hybrid X25519MLKEM768** key exchange (uTLS `chrome` fingerprint), AES-GCM/ChaCha20. |
-| Proxy crypto (paranoid) | + **VLESS Encryption `mlkem768x25519plus`** (encrypted, forward-secret hybrid ML-KEM-768 + X25519 exchange inside REALITY) + **ML-DSA-65** REALITY signatures (anti future-MITM). Uses an RSA certificate so the chain is long enough (≥ 3500 B) to carry the signature; skipped automatically otherwise. |
-| Website TLS | TLS 1.3 only, X25519MLKEM768 when nginx's OpenSSL ≥ 3.5 (falls back to X25519), ECDSA P-256 cert, HSTS, no session tickets / 0-RTT. |
+| Proxy crypto (paranoid) | + **VLESS Encryption `mlkem768x25519plus`** (encrypted, forward-secret hybrid ML-KEM-768 + X25519 exchange inside REALITY, **authenticated with ML-KEM-768**) + **ML-DSA-65** REALITY signatures (post-quantum server authentication). Uses an RSA-3072 certificate so the chain is long enough (≥ 3500 B) to carry the signature; ML-DSA is skipped automatically otherwise. Links are ~4.5 KB (no QR code). **Recommended since Dec 2026.** |
+| Website TLS | TLS 1.3 only. Hybrid PQ groups first (X25519MLKEM768, SecP384r1MLKEM1024) when nginx's OpenSSL ≥ 3.5; classical-only clients get P-384 before X25519/P-256. ECDSA **P-384** cert (RSA-3072 in paranoid mode), HSTS, no session tickets / 0-RTT. |
 | Kernel | MPTCP disabled (Oct 2026 remote-root bug), `tcp_migrate_req=0`, BBR, no ICMP redirects; Xray ≥ 26.10.31 enforced. |
 | Updates | `unattended-upgrades` on; pending security updates applied during install. |
 | Firewall | ufw default-deny; allows only SSH (auto-detected ports), 80/tcp, 443/tcp, 443/udp. |
@@ -66,14 +66,27 @@ browser ─UDP 443──▶ │ nginx HTTP/3 ─▶ website · /ariang · /jsonr
 
 ### Why hybrid, not "pure post-quantum"?
 
-In November 2026 an AI-discovered **quantum** algorithm against ML-KEM was reported
-(Guardian, 2026-11-30; the cryptographers' review group <https://cirg.org> has not
-published its statement yet). It needs a quantum computer, so nothing is broken today,
-but it shows lattice schemes may be weaker than hoped. A hybrid exchange
-(X25519 + ML-KEM-768) stays secure as long as **either** part holds, so it is never worse
-than classical X25519 and still protects against "record now, decrypt later" if the
-ML-KEM result turns out impractical. This project therefore never removes X25519 and
-will revisit the defaults once the details are public.
+On 2026-11-30 Anthropic published an AI-discovered **quantum** algorithm against
+structured lattices. The Cryptography Incident Review Group (<https://cirg.org>) found it
+far *less* practical than existing attacks at the ML-KEM/ML-DSA parameters, so they remain
+sound, but it shows lattice schemes deserve caution. A hybrid exchange
+(X25519 + ML-KEM-768) stays secure as long as **either** part holds, so this project
+never removes the classical half of a key exchange.
+
+### December 2026: move away from 256-bit elliptic curves
+
+On 2026-12-01 the NSA, CISA and ONCD reported undisclosed AI-found advances against
+"some cryptographic systems currently in use" and urged an immediate move to
+post-quantum cryptography; the NSA advisory flags elliptic curves other than P-384/P-521
+and EdDSA, but not RSA. Hybrid key exchange still protects confidentiality, but
+**authentication** that relies only on X25519 is the weak spot. Hence:
+
+* paranoid mode authenticates the inner VLESS layer with ML-KEM-768 (REALITY keeps its
+  X25519 check, so server authentication is hybrid across the two layers) and adds
+  ML-DSA-65 signatures; existing paranoid installs upgrade on `--update` (clients must
+  re-import the link);
+* the website prefers P-384 for classical clients and uses a P-384 (or RSA-3072)
+  certificate.
 
 ## Command reference
 

@@ -2,9 +2,9 @@
 ssl_certificate {{CERT_FULLCHAIN}};
 ssl_certificate_key {{CERT_PRIVKEY}};
 
-# TLS 1.3 only. Key exchange prefers the hybrid post-quantum group
-# X25519MLKEM768 when nginx's OpenSSL supports it (>= 3.5); X25519 always remains
-# in the hybrid, so security never drops below classical X25519.
+# TLS 1.3 only. Key exchange prefers hybrid post-quantum groups (X25519MLKEM768,
+# SecP384r1MLKEM1024) when nginx's OpenSSL supports them (>= 3.5); classical-only
+# clients are steered to P-384 before X25519/P-256.
 ssl_protocols TLSv1.3;
 ssl_ecdh_curve {{SSL_ECDH_CURVE}};
 ssl_session_tickets off;
