@@ -136,6 +136,21 @@ It runs automatically at the end of every install/update.
 * FileBrowser: `https://file.<domain>/`, user `admin`, password from the summary.
   Downloads from aria2 land in `/var/www/<domain>/downloads` and appear there.
 
+### Vault web app (optional, Vercel)
+
+[`web/`](web/) is a React front end for FileBrowser that runs on Vercel, for networks
+that block the VPS domain but not `*.vercel.app`. Listings, login, rename and shares go
+through a small same-origin proxy on Vercel; videos, downloads and uploads go straight to
+`file.<domain>` (short-lived share links, resumable tus uploads). Allow the app's origin
+for direct uploads with:
+
+```bash
+sudo new-action-x --update-no-xray --vault-origin https://<app>.vercel.app --yes
+```
+
+Without it, uploads still work through Vercel (slower, counts against Vercel's quota).
+Setup and details: [web/README.md](web/README.md).
+
 ## Files
 
 | Path | Content |

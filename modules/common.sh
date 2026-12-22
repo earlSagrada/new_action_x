@@ -129,6 +129,7 @@ save_state() {
     printf 'PROFILE=%q\n' "${PROFILE:-full}"
     printf 'PROTOCOL=%q\n' "${PROTOCOL:-vision}"
     printf 'SECURITY_LEVEL=%q\n' "${SECURITY_LEVEL:-standard}"
+    printf 'VAULT_ORIGIN=%q\n' "${VAULT_ORIGIN:-}"
   } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -140,7 +141,7 @@ load_state() {
   while IFS= read -r line; do
     [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || continue
     key="${BASH_REMATCH[1]}"
-    case "$key" in DOMAIN|EMAIL|PROFILE|PROTOCOL|SECURITY_LEVEL) ;; *) continue ;; esac
+    case "$key" in DOMAIN|EMAIL|PROFILE|PROTOCOL|SECURITY_LEVEL|VAULT_ORIGIN) ;; *) continue ;; esac
     if [[ -z "${!key:-}" ]]; then
       eval "val=${BASH_REMATCH[2]}"
       printf -v "$key" '%s' "$val"

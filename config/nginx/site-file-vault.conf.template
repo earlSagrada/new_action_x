@@ -1,0 +1,36 @@
+
+    # Vault web app (web/, hosted on Vercel at {{VAULT_ORIGIN}}): resumable uploads go
+    # straight to the VPS, so /api/tus/ answers CORS for that origin only. Server-level
+    # add_header keeps the TLS snippet's headers inherited; empty values are not sent.
+    set $vault_cors_origin "";
+    set $vault_cors_methods "";
+    set $vault_cors_headers "";
+    set $vault_cors_expose "";
+    set $vault_cors_max_age "";
+    if ($uri ~ ^/api/tus/) {
+        set $vault_cors_origin "{{VAULT_ORIGIN}}";
+        set $vault_cors_methods "POST, HEAD, PATCH, DELETE, OPTIONS";
+        set $vault_cors_headers "X-Auth, Content-Type, Upload-Length, Upload-Offset, Tus-Resumable";
+        set $vault_cors_expose "Upload-Offset, Upload-Length, Location, X-Renew-Token";
+        set $vault_cors_max_age "86400";
+    }
+    add_header Access-Control-Allow-Origin $vault_cors_origin always;
+    add_header Access-Control-Allow-Methods $vault_cors_methods always;
+    add_header Access-Control-Allow-Headers $vault_cors_headers always;
+    add_header Access-Control-Expose-Headers $vault_cors_expose always;
+    add_header Access-Control-Max-Age $vault_cors_max_age always;
+
+    location ^~ /api/tus/ {
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }

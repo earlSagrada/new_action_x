@@ -55,6 +55,7 @@ PROTOCOL_FLAG=""
 SECURITY_FLAG=""
 SSH_KEYS_ONLY=""
 ENABLE_FIREWALL="${ENABLE_FIREWALL:-true}"
+VAULT_ORIGIN_FLAG=""
 LOG_FILE=""
 
 usage() {
@@ -82,6 +83,8 @@ Options:
   --standard          Hybrid post-quantum TLS only (default)
   --ssh-keys-only     Disable SSH password login (only if a key is installed)
   --no-firewall       Do not configure ufw
+  --vault-origin URL  Allow the Vault web app (web/, e.g. https://x.vercel.app) to upload
+                      to FileBrowser directly (CORS on file.<domain>/api/tus/). "none" removes it
   --yes               Non-interactive: accept defaults, no questions
   --force             Continue even if preflight checks fail
   -h, --help          Show this help
@@ -106,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --standard)          SECURITY_FLAG="standard"; shift ;;
     --ssh-keys-only)     SSH_KEYS_ONLY="true"; shift ;;
     --no-firewall)       ENABLE_FIREWALL="false"; shift ;;
+    --vault-origin)      VAULT_ORIGIN_FLAG="${2:-}"; shift 2 ;;
     --yes|-y)            ASSUME_YES=true; shift ;;
     --force)             FORCE=true; shift ;;
     -h|--help)           usage; exit 0 ;;
@@ -122,6 +126,17 @@ case "${PROTOCOL_FLAG:-vision}" in vision|xhttp|tcp) ;; *) die "--protocol must 
 
 load_state
 
+# The flag wins over the saved value; "none" removes a saved origin.
+if [[ -n "$VAULT_ORIGIN_FLAG" ]]; then
+  if [[ "${VAULT_ORIGIN_FLAG,,}" == "none" ]]; then
+    VAULT_ORIGIN=""
+  else
+    VAULT_ORIGIN="${VAULT_ORIGIN_FLAG,,}"
+    VAULT_ORIGIN="${VAULT_ORIGIN%/}"
+    [[ "$VAULT_ORIGIN" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$ ]] \
+      || die "--vault-origin must look like https://name.vercel.app (no path)."
+  fi
+fi
 cancelled() {
   echo "Cancelled - nothing was changed."
   exit 0
@@ -235,6 +250,8 @@ describe_plan() {
   [[ "$SECURITY_LEVEL" == "paranoid" ]] && sec="Paranoid (+ ML-KEM-768 VLESS encryption/auth, ML-DSA-65)"
   local ssh="unchanged"
   [[ "${SSH_KEYS_ONLY:-false}" == "true" ]] && ssh="keys only (password login off)"
+  local vault=""
+  [[ "$PROFILE" == "full" ]] && vault=$'\n'"Vault:     ${VAULT_ORIGIN:-not configured (--vault-origin https://<app>.vercel.app)}"
   cat <<EOF
 Action:    $1
 Install:   $prof
@@ -242,7 +259,7 @@ Domain:    $names
 Proxy:     VLESS + REALITY + ${PROTOCOL^} on TCP 443
 Security:  $sec
 SSH:       $ssh
-Firewall:  $([[ "$ENABLE_FIREWALL" == "true" ]] && echo "allow SSH, 80, 443/tcp, 443/udp; deny the rest" || echo "not managed")
+Firewall:  $([[ "$ENABLE_FIREWALL" == "true" ]] && echo "allow SSH, 80, 443/tcp, 443/udp; deny the rest" || echo "not managed")${vault}
 
 Checks:
 ${PF_TEXT:-  (skipped)}
@@ -285,7 +302,7 @@ collect_install_inputs() {
   if [[ -z "$SSH_KEYS_ONLY" ]]; then
     if $INTERACTIVE && [[ "$action" == "install" ]]; then ask_ssh; else SSH_KEYS_ONLY=false; fi
   fi
-  export DOMAIN EMAIL PROFILE PROTOCOL SECURITY_LEVEL SSH_KEYS_ONLY ENABLE_FIREWALL
+  export DOMAIN EMAIL PROFILE PROTOCOL SECURITY_LEVEL SSH_KEYS_ONLY ENABLE_FIREWALL VAULT_ORIGIN
 }
 
 # ------------- Execution ---------------------------------------------------------
@@ -374,6 +391,9 @@ final_summary() {
         echo "  user: admin   password: $fb_pw"
       else
         echo "  existing password kept (reset: sudo new-action-x --reset-fb-password)"
+      fi
+      if [[ -n "${VAULT_ORIGIN:-}" ]]; then
+        echo "Vault app:    $VAULT_ORIGIN  (direct uploads allowed; log in with the FileBrowser account)"
       fi
     fi
     echo

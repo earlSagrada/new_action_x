@@ -174,15 +174,20 @@ render_tls_snippet() {
 configure_final_site() {
   ARIA2_LOCATIONS=""
   FILE_SERVER_BLOCK=""
+  VAULT_LOCATIONS=""
+  VAULT_ORIGIN="${VAULT_ORIGIN:-}"
   if [[ "$PROFILE" == "full" ]]; then
     ARIA2_LOCATIONS="$(<"${SCRIPT_DIR}/config/nginx/site-aria2-locations.conf.template")"
     FILE_SERVER_BLOCK="$(<"${SCRIPT_DIR}/config/nginx/site-file.conf.template")"
+    if [[ -n "$VAULT_ORIGIN" ]]; then
+      VAULT_LOCATIONS="$(<"${SCRIPT_DIR}/config/nginx/site-file-vault.conf.template")"
+    fi
   fi
-  export ARIA2_LOCATIONS FILE_SERVER_BLOCK
+  export ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN
 
   # Block variables first so their own {{VARS}} get substituted afterwards.
   render_template "${SCRIPT_DIR}/config/nginx/site.conf.template" "$NGINX_SITE" \
-    ARIA2_LOCATIONS FILE_SERVER_BLOCK LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
+    ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
     HTTP2_DIRECTIVE BACKEND_LISTEN_PARAMS REALITY_BACKEND SERVER_NAMES DOMAIN FILE_SUBDOMAIN WEBROOT
   if grep -q "{{" "$NGINX_SITE"; then
     die "Rendered nginx site still contains {{...}} tokens: $NGINX_SITE"
