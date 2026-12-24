@@ -141,6 +141,20 @@ that browses through the first one that passes, so you can test ITVX playback lo
 It only ever deletes instances it created (tag `nax-probe`); `keep <id>` makes one
 permanent. Results are logged to `%LOCALAPPDATA%\nax-ip-hunt\results.csv`.
 
+In Dec 2026 every Vultr London IP tried (9 IPs, 7 ranges) failed ITVX's VPN check, while UK
+ISP ("static residential") proxies worked. So ITVX can leave through such a proxy while
+everything else stays direct:
+
+```bash
+echo 'host:port:user:pass' | sudo new-action-x --set-uk-exit   # or run it and type the line
+sudo new-action-x --clear-uk-exit
+```
+
+Only `itv.com`, `itvx.com` and `itvstatic.com` use it (`UK_EXIT_DOMAINS` in `modules/xray.sh`).
+The credentials are stored in `/etc/new_action_x/secrets/uk_exit_proxy` and kept by
+`--update`. Test a proxy in a browser first with `python tools/vultr_ip_hunt.py proxy <n>`
+(reads `%LOCALAPPDATA%\nax-ip-hunt\uk-proxies.txt`, one `host:port:user:pass` per line).
+
 ## AriaNg / FileBrowser
 
 * AriaNg: `https://<domain>/ariang/` → *AriaNg Settings → RPC*: host `<domain>`,

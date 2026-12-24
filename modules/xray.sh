@@ -25,6 +25,11 @@ PROTOCOL="${PROTOCOL:-${CONFIG_STYLE:-}}"
 [[ "$PROTOCOL" == "tcp" ]] && PROTOCOL="vision"
 SECURITY_LEVEL="${SECURITY_LEVEL:-standard}"
 
+# Optional UK residential exit (secret "uk_exit_proxy" = host:port:user:pass of an HTTP proxy,
+# set with `new-action-x --set-uk-exit`). ITVX rejects datacenter IPs ("Using a VPN?",
+# ITV-1T-102), so only these domains leave through it; everything else stays direct.
+UK_EXIT_DOMAINS='["domain:itv.com","domain:itvx.com","domain:itvstatic.com"]'
+
 # ---------------------------------------------------------------- install
 xray_version() {
   "$XRAY_BIN" version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true
@@ -198,11 +203,13 @@ load_existing_keys() {
 render_config() {
   local template="$TEMPLATE_DIR/reality-${PROTOCOL}.json.template"
   [[ -f "$template" ]] || die "Unknown PROTOCOL '$PROTOCOL' (expected vision or xhttp)."
-  local tmp
+  local tmp uk_exit
   tmp="$(mktemp --suffix=.json)"
+  uk_exit="$(read_secret uk_exit_proxy)"
   jq --arg uuid "$UUID" --arg pk "$PRIVATE_KEY" --arg sid "$SHORT_ID" \
      --arg domain "$DOMAIN" --arg target "$REALITY_BACKEND" --arg dec "$DECRYPTION" \
-     --arg seed "${MLDSA_SEED:-}" --arg path "$XHTTP_PATH" '
+     --arg seed "${MLDSA_SEED:-}" --arg path "$XHTTP_PATH" \
+     --arg ukexit "$uk_exit" --argjson ukdomains "$UK_EXIT_DOMAINS" '
     .inbounds[0].settings.clients[0].id = $uuid
     | .inbounds[0].settings.decryption = $dec
     | .inbounds[0].streamSettings.realitySettings.privateKey = $pk
@@ -212,6 +219,12 @@ render_config() {
     | if $seed != "" then .inbounds[0].streamSettings.realitySettings.mldsa65Seed = $seed else . end
     | if .inbounds[0].streamSettings.network == "xhttp"
       then .inbounds[0].streamSettings.xhttpSettings.path = $path else . end
+    | if $ukexit != "" then
+        ($ukexit | capture("^(?<h>[^:]+):(?<p>[0-9]+):(?<u>[^:]+):(?<pw>.+)$")) as $x
+        | .outbounds += [{protocol: "http", tag: "uk-exit",
+                          settings: {address: $x.h, port: ($x.p | tonumber), user: $x.u, pass: $x.pw}}]
+        | .routing.rules += [{type: "field", domain: $ukdomains, outboundTag: "uk-exit"}]
+      else . end
   ' "$template" > "$tmp"
 
   if ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then

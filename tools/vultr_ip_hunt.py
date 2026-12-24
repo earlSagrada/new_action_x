@@ -7,6 +7,7 @@ you can test ITVX playback by hand (its VPN check needs a logged-in account).
 
     python tools/vultr_ip_hunt.py hunt [--max 10] [--region lhr] [--plan vc2-1c-1gb] [--no-browser]
     python tools/vultr_ip_hunt.py browse <instance-id>
+    python tools/vultr_ip_hunt.py proxy <n>        # test browser via line n of uk-proxies.txt
     python tools/vultr_ip_hunt.py keep <instance-id>
     python tools/vultr_ip_hunt.py drop <instance-id>
     python tools/vultr_ip_hunt.py list
@@ -42,7 +43,9 @@ IP_CHECK = REPO / "bin" / "ip-check.sh"
 STATE = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "nax-ip-hunt"
 LOG = STATE / "results.csv"
 KNOWN_HOSTS = STATE / "known_hosts"
+PROXIES = STATE / "uk-proxies.txt"  # host:port:user:pass per line, e.g. from an ISP proxy provider
 SOCKS_PORT = 18080
+FORWARD_PORT = 18081
 ITV_LIVE = "https://www.itv.com/watch?channel=itv"
 
 
@@ -196,6 +199,18 @@ def port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def open_browser(proxy_arg: str) -> subprocess.Popen | None:
+    exe = find_browser()
+    if not exe:
+        print(f"No Edge/Chrome found. Point your browser's proxy at {proxy_arg}.")
+        return None
+    return subprocess.Popen([
+        exe, f"--user-data-dir={STATE / 'browser-profile'}", f"--proxy-server={proxy_arg}",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
+        "--no-first-run", "--new-window", "https://ipinfo.io/json", ITV_LIVE,
+    ])
+
+
 def browse(ip: str) -> tuple[subprocess.Popen, subprocess.Popen | None]:
     """SSH SOCKS tunnel + a separate browser profile that only uses it (ITV login is kept)."""
     if port_open(SOCKS_PORT):
@@ -208,16 +223,64 @@ def browse(ip: str) -> tuple[subprocess.Popen, subprocess.Popen | None]:
     else:
         tunnel.terminate()
         raise RuntimeError("SOCKS tunnel did not start")
-    exe = find_browser()
-    if not exe:
-        print(f"No Edge/Chrome found. Set your browser's SOCKS5 proxy to 127.0.0.1:{SOCKS_PORT}.")
-        return tunnel, None
-    browser = subprocess.Popen([
-        exe, f"--user-data-dir={STATE / 'browser-profile'}", f"--proxy-server=socks5://127.0.0.1:{SOCKS_PORT}",
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
-        "--no-first-run", "--new-window", "https://ipinfo.io/json", ITV_LIVE,
-    ])
-    return tunnel, browser
+    return tunnel, open_browser(f"socks5://127.0.0.1:{SOCKS_PORT}")
+
+
+def forward_to_proxy(host: str, port: int, user: str, password: str) -> None:
+    """Local unauthenticated HTTP proxy on FORWARD_PORT that adds the upstream proxy's
+    credentials (Chromium cannot take them on the command line). Runs in daemon threads."""
+    import base64
+    import threading
+
+    auth = b"Proxy-Authorization: Basic " + base64.b64encode(f"{user}:{password}".encode()) + b"\r\n"
+
+    def pipe(a: socket.socket, b: socket.socket) -> None:
+        try:
+            while d := a.recv(65536):
+                b.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def handle(c: socket.socket) -> None:
+        try:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                d = c.recv(65536)
+                if not d:
+                    c.close()
+                    return
+                buf += d
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            first, _, hdrs = head.partition(b"\r\n")
+            kept = [h for h in hdrs.split(b"\r\n") if h and not h.lower().startswith(b"proxy-authorization")]
+            if not first.upper().startswith(b"CONNECT"):
+                # One request per connection, so every plain-HTTP request carries the credentials.
+                kept = [h for h in kept if not h.lower().startswith((b"connection", b"proxy-connection"))]
+                kept.append(b"Connection: close")
+            u = socket.create_connection((host, port), timeout=20)
+            u.settimeout(None)
+            u.sendall(first + b"\r\n" + b"".join(h + b"\r\n" for h in kept) + auth + b"\r\n" + rest)
+            threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+            pipe(c, u)
+        except OSError:
+            c.close()
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", FORWARD_PORT))
+    srv.listen(64)
+
+    def serve() -> None:
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
 
 
 def ask(prompt: str, choices: str) -> str:
@@ -263,6 +326,23 @@ def cmd_browse(a: argparse.Namespace) -> None:
         input()
     finally:
         stop(browser, tunnel)
+
+
+def cmd_proxy(a: argparse.Namespace) -> None:
+    lines = [ln.strip() for ln in PROXIES.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+    if not 1 <= a.n <= len(lines):
+        sys.exit(f"{PROXIES} has {len(lines)} proxies; pick 1..{len(lines)}.")
+    host, port, user, password = lines[a.n - 1].split(":", 3)
+    if port_open(FORWARD_PORT):
+        sys.exit(f"Port {FORWARD_PORT} is already in use (another test still running?).")
+    forward_to_proxy(host, int(port), user, password)
+    browser = open_browser(f"http://127.0.0.1:{FORWARD_PORT}")
+    print(f"Browsing via proxy #{a.n} ({host}). Turn your VPN off, play ITV1 live,\n"
+          "then press Enter here to close.")
+    try:
+        input()
+    finally:
+        stop(browser)
 
 
 def cmd_hunt(a: argparse.Namespace) -> None:
@@ -352,6 +432,9 @@ def main() -> None:
     h.add_argument("--no-browser", action="store_true", help="stop at the first geo-check pass")
     h.set_defaults(fn=cmd_hunt)
     sub.add_parser("list", help="list instances").set_defaults(fn=cmd_list)
+    pr = sub.add_parser("proxy", help=f"test browser via line n of {PROXIES.name}")
+    pr.add_argument("n", type=int)
+    pr.set_defaults(fn=cmd_proxy)
     for name, fn in (("browse", cmd_browse), ("keep", cmd_keep), ("drop", cmd_drop)):
         s = sub.add_parser(name)
         s.add_argument("id")

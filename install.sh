@@ -74,6 +74,9 @@ Modes:
   --check             Run the health check (xray-check)
   --show-rpc-token    Print the Aria2 RPC secret
   --reset-fb-password Generate a new FileBrowser admin password
+  --set-uk-exit       Route ITVX through a UK residential HTTP proxy; reads
+                      host:port:user:pass from stdin (ITVX blocks datacenter IPs)
+  --clear-uk-exit     Remove that proxy; all traffic leaves directly again
 
 Options:
   --domain NAME       Domain pointing to this server (DNS only / grey cloud)
@@ -102,6 +105,8 @@ while [[ $# -gt 0 ]]; do
     --check)             MODE="check"; shift ;;
     --show-rpc-token)    MODE="show-rpc-token"; shift ;;
     --reset-fb-password) MODE="reset-fb-password"; shift ;;
+    --set-uk-exit)       MODE="set-uk-exit"; shift ;;
+    --clear-uk-exit)     MODE="clear-uk-exit"; shift ;;
     --domain)            DOMAIN="${2:-}"; shift 2 ;;
     --email)             EMAIL="${2:-}"; shift 2 ;;
     --protocol)          PROTOCOL_FLAG="${2:-}"; shift 2 ;;
@@ -469,6 +474,31 @@ Every device must import the new link afterwards. Continue?" no || cancelled
   module xray.sh --show
 }
 
+# The proxy credentials come from stdin so they never appear in the shell history or `ps`.
+set_uk_exit() {
+  [[ -n "${DOMAIN:-}" ]] || die "No existing install found."
+  local line=""
+  if [[ -t 0 ]]; then
+    read -rsp "UK proxy (host:port:user:pass): " line; echo
+  else
+    IFS= read -r line || true
+  fi
+  line="${line//[$'\r\n\t ']/}"
+  [[ "$line" =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}:[^:]+:.+$ ]] || die "Expected host:port:user:pass."
+  write_secret uk_exit_proxy "$line"
+  export DOMAIN PROTOCOL SECURITY_LEVEL
+  module xray.sh --update
+  log "ITVX now leaves through the UK proxy ${line%%:*}; everything else is unchanged."
+}
+
+clear_uk_exit() {
+  [[ -n "${DOMAIN:-}" ]] || die "No existing install found."
+  rm -f "$SECRETS_DIR/uk_exit_proxy"
+  export DOMAIN PROTOCOL SECURITY_LEVEL
+  module xray.sh --update
+  log "UK exit removed; all traffic leaves directly."
+}
+
 show_rpc_token() {
   local token
   token="$(read_secret aria2_rpc_secret)"
@@ -492,6 +522,8 @@ case "$MODE" in
   update)            do_update true ;;
   update-no-xray)    do_update false ;;
   rotate-keys)       do_rotate_keys ;;
+  set-uk-exit)       set_uk_exit ;;
+  clear-uk-exit)     clear_uk_exit ;;
   show)              module xray.sh --show ;;
   check)
     if [[ -x /usr/local/bin/xray-check ]]; then /usr/local/bin/xray-check; else bash "$WORK_DIR/bin/xray-check.sh"; fi
