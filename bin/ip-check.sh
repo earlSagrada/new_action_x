@@ -3,8 +3,11 @@
 # No login needed: both services answer the geo question before asking for an account.
 #   BBC  mediaselector: "geolocation" = blocked, a "media" list = allowed.
 #   ITVX simulcast playlist: 403 "geoblock" = blocked, 401 "No user auth token" = allowed.
-# Usage: ip-check [--quiet]. Last line: "RESULT ip=<ip> bbc=PASS|FAIL|ERROR itv=...".
-# Exit code 0 = both PASS. Runs as any user; needs curl.
+# ITVX also blocks VPN/datacenter IPs at playback (error ITV-1T-102) even when the geo check
+# passes, so "itv_geo=PASS" is necessary but not sufficient. The "hosting" line (ip-api.com)
+# shows whether the IP is listed as a datacenter IP, which is what that second check catches.
+# Usage: ip-check [--quiet]. Last line: "RESULT ip=<ip> hosting=yes|no bbc=... itv_geo=...".
+# Exit code 0 = both geo checks PASS. Runs as any user; needs curl.
 set -uo pipefail
 
 QUIET=false
@@ -31,6 +34,14 @@ info="$(curl -s -4 --max-time 10 https://ipinfo.io/json 2>/dev/null || true)"
 ip="$(grep -oP '"ip":\s*"\K[^"]+' <<<"$info" || true)"
 say "IP:      ${ip:-unknown}  $(grep -oP '"country":\s*"\K[^"]+' <<<"$info" || true)  $(grep -oP '"org":\s*"\K[^"]+' <<<"$info" || true)"
 
+flags="$(curl -s -4 --max-time 10 'http://ip-api.com/json/?fields=hosting,proxy' 2>/dev/null || true)"
+case "$flags" in
+  *'"hosting":true'*) hosting=yes ;;
+  *'"hosting":false'*) hosting=no ;;
+  *) hosting=unknown ;;
+esac
+say "Hosting: $hosting (datacenter IP per ip-api.com; ITVX blocks these as VPN)"
+
 r="$(fetch "$BBC_URL")"; code="${r##*$'\n'}"; body="${r%$'\n'*}"
 if [[ "$body" == *'"media"'* ]]; then bbc=PASS
 elif [[ "$body" == *'"geolocation"'* ]]; then bbc=FAIL
@@ -43,8 +54,8 @@ code="${r##*$'\n'}"; body="${r%$'\n'*}"
 if [[ "$body" == *geoblock* ]]; then itv=FAIL
 elif [[ "$code" == 401 || "$code" == 200 ]]; then itv=PASS
 else itv=ERROR; fi
-say "ITV:     $itv (HTTP $code)"
+say "ITV geo: $itv (HTTP $code)"
 [[ "$itv" == ERROR ]] && say "         $(head -c 200 <<<"$body" | tr -d '\n')"
 
-echo "RESULT ip=${ip:-unknown} bbc=$bbc itv=$itv"
+echo "RESULT ip=${ip:-unknown} hosting=$hosting bbc=$bbc itv_geo=$itv"
 [[ "$bbc" == PASS && "$itv" == PASS ]]

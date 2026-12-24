@@ -131,6 +131,8 @@ It runs automatically at the end of every install/update.
 `bash bin/ip-check.sh` (any server, no root, no login) tells whether the public IPv4 passes
 the UK geo checks of BBC iPlayer and ITVX. It asks each service's playback API directly:
 BBC answers `geolocation` and ITV `403 geoblock` for blocked IPs. Exit code 0 = both pass.
+ITVX additionally rejects datacenter IPs at playback ("Using a VPN?", ITV-1T-102); the
+`hosting=yes` field flags such IPs (the Vultr London IP tested in Dec 2026 is one).
 
 ## AriaNg / FileBrowser
 
