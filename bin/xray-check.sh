@@ -81,9 +81,9 @@ else
     inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks", settings: {udp: false}}],
     outbounds: [{
       protocol: "vless",
-      settings: {vnext: [{address: "127.0.0.1", port: 443, users: [{
-        id: $c.uuid, encryption: $c.encryption,
-        flow: (if $c.protocol == "vision" then "xtls-rprx-vision" else "" end)}]}]},
+      # Flat VLESS outbound settings (Xray >= 26.12 removed the old "vnext" form).
+      settings: {address: "127.0.0.1", port: 443, id: $c.uuid, encryption: $c.encryption,
+                 flow: (if $c.protocol == "vision" then "xtls-rprx-vision" else "" end)},
       streamSettings: ({
         network: (if $c.protocol == "xhttp" then "xhttp" else "raw" end),
         security: "reality",
