@@ -128,6 +128,10 @@ certificate expiry, that browsers see a normal HTTPS site through REALITY, and f
 starts a temporary local client and makes a real request through the proxy.
 It runs automatically at the end of every install/update.
 
+`bash bin/ip-check.sh` (any server, no root, no login) tells whether the public IPv4 passes
+the UK geo checks of BBC iPlayer and ITVX. It asks each service's playback API directly:
+BBC answers `geolocation` and ITV `403 geoblock` for blocked IPs. Exit code 0 = both pass.
+
 ## AriaNg / FileBrowser
 
 * AriaNg: `https://<domain>/ariang/` → *AriaNg Settings → RPC*: host `<domain>`,
