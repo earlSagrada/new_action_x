@@ -134,6 +134,13 @@ BBC answers `geolocation` and ITV `403 geoblock` for blocked IPs. Exit code 0 = 
 ITVX additionally rejects datacenter IPs at playback ("Using a VPN?", ITV-1T-102); the
 `hosting=yes` field flags such IPs (the Vultr London IP tested in Dec 2026 is one).
 
+To get a different Vultr IP, `python tools/vultr_ip_hunt.py hunt` (on your PC, needs
+`VULTR_API_KEY` and your SSH key in ssh-agent) creates cheap probe instances, runs
+`ip-check` on each, deletes the ones that fail, and opens a separate Edge/Chrome profile
+that browses through the first one that passes, so you can test ITVX playback logged in.
+It only ever deletes instances it created (tag `nax-probe`); `keep <id>` makes one
+permanent. Results are logged to `%LOCALAPPDATA%\nax-ip-hunt\results.csv`.
+
 ## AriaNg / FileBrowser
 
 * AriaNg: `https://<domain>/ariang/` → *AriaNg Settings → RPC*: host `<domain>`,
