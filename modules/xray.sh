@@ -12,12 +12,15 @@ set -euo pipefail
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_DIR="$(cd "$MODULE_DIR/.." && pwd)"
 source "$SCRIPT_DIR/modules/common.sh"
+# is_cloudflare_ip / resolve_a (used to decide whether the CDN line is ready).
+source "$SCRIPT_DIR/modules/preflight.sh"
 
 TEMPLATE_DIR="$SCRIPT_DIR/config/xray"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 QR_PNG="$STATE_DIR/xray_qr.png"
 LINK_FILE="$STATE_DIR/vless_link.txt"
+CLIENT_XRAY="$STATE_DIR/client-xray.json"
 LEGACY_PUBKEY="$SCRIPT_DIR/config/xray_public_key"
 
 # CONFIG_STYLE is the pre-2026.12 name of PROTOCOL ("tcp" meant Vision).
@@ -199,6 +202,38 @@ load_existing_keys() {
   return 0
 }
 
+# ---------------------------------------------------------------- fallback lines
+# Hysteria2 needs the certificate, but Xray cannot read Let's Encrypt's root-only key.
+sync_xray_tls() {
+  local live="/etc/letsencrypt/live/$DOMAIN"
+  HY2_ENABLED=false
+  [[ -r "$live/fullchain.pem" && -r "$live/privkey.pem" ]] || return 0
+  install -d -m 750 -o root -g "$(xray_group)" "$XRAY_TLS_DIR"
+  install -m 640 -o root -g "$(xray_group)" "$live/fullchain.pem" "$XRAY_TLS_DIR/fullchain.pem"
+  install -m 640 -o root -g "$(xray_group)" "$live/privkey.pem" "$XRAY_TLS_DIR/privkey.pem"
+  HY2_ENABLED=true
+}
+
+# The CDN line is offered only once cdn.<domain> is proxied by Cloudflare (orange cloud).
+detect_cdn() {
+  local name="${CDN_DOMAIN:-cdn.$DOMAIN}" addrs a
+  CDN_READY=""
+  addrs="$(resolve_a "$name")"
+  [[ -n "$addrs" ]] || return 0
+  for a in $addrs; do is_cloudflare_ip "$a" || return 0; done
+  CDN_READY="$name"
+}
+
+prepare_fallbacks() {
+  ensure_fallback_secrets
+  sync_xray_tls
+  $HY2_ENABLED || record_warning "Hysteria2 line skipped: no certificate in /etc/letsencrypt/live/$DOMAIN yet."
+  detect_cdn
+  if [[ -z "$CDN_READY" ]]; then
+    record_warning "CDN line not active: create 'cdn.$DOMAIN' in Cloudflare (proxied / orange cloud, SSL mode Full), then run 'new-action-x --update'."
+  fi
+}
+
 # ---------------------------------------------------------------- config
 render_config() {
   local template="$TEMPLATE_DIR/reality-${PROTOCOL}.json.template"
@@ -209,7 +244,10 @@ render_config() {
   jq --arg uuid "$UUID" --arg pk "$PRIVATE_KEY" --arg sid "$SHORT_ID" \
      --arg domain "$DOMAIN" --arg target "$REALITY_BACKEND" --arg dec "$DECRYPTION" \
      --arg seed "${MLDSA_SEED:-}" --arg path "$XHTTP_PATH" \
-     --arg ukexit "$uk_exit" --argjson ukdomains "$UK_EXIT_DOMAINS" '
+     --arg ukexit "$uk_exit" --argjson ukdomains "$UK_EXIT_DOMAINS" \
+     --arg fbpath "$FB_XHTTP_PATH" --arg xbhost "${XHTTP_BACKEND%:*}" --argjson xbport "${XHTTP_BACKEND##*:}" \
+     --argjson hy2 "$HY2_ENABLED" --arg hy2pw "$HY2_PASSWORD" --argjson hy2port "$HY2_PORT" \
+     --arg tlsdir "$XRAY_TLS_DIR" --arg webroot "/var/www/$DOMAIN/html" '
     .inbounds[0].settings.clients[0].id = $uuid
     | .inbounds[0].settings.decryption = $dec
     | .inbounds[0].streamSettings.realitySettings.privateKey = $pk
@@ -219,6 +257,19 @@ render_config() {
     | if $seed != "" then .inbounds[0].streamSettings.realitySettings.mldsa65Seed = $seed else . end
     | if .inbounds[0].streamSettings.network == "xhttp"
       then .inbounds[0].streamSettings.xhttpSettings.path = $path else . end
+    # Fallback line 1: plain XHTTP behind nginx (TLS ends in nginx, directly or via Cloudflare).
+    | .inbounds += [{tag: "vless-xhttp-fallback", listen: $xbhost, port: $xbport, protocol: "vless",
+        settings: {clients: [{id: $uuid, flow: ""}], decryption: $dec},
+        streamSettings: {network: "xhttp", xhttpSettings: {path: $fbpath, mode: "auto"}},
+        sniffing: .inbounds[0].sniffing}]
+    # Fallback line 2: Hysteria2 (QUIC); probes without the password see the decoy site.
+    | if $hy2 then .inbounds += [{tag: "hysteria2-fallback", port: $hy2port, protocol: "hysteria",
+        settings: {version: 2, users: [{auth: $hy2pw}]},
+        streamSettings: {network: "hysteria", security: "tls",
+          tlsSettings: {alpn: ["h3"], certificates: [{certificateFile: ($tlsdir + "/fullchain.pem"),
+                                                      keyFile: ($tlsdir + "/privkey.pem")}]},
+          hysteriaSettings: {version: 2, masquerade: {type: "file", dir: $webroot}}},
+        sniffing: .inbounds[0].sniffing}] else . end
     | if $ukexit != "" then
         ($ukexit | capture("^(?<h>[^:]+):(?<p>[0-9]+):(?<u>[^:]+):(?<pw>.+)$")) as $x
         | .outbounds += [{protocol: "http", tag: "uk-exit",
@@ -241,10 +292,14 @@ save_client_info() {
   ensure_state_dir
   jq -n --arg domain "$DOMAIN" --arg protocol "$PROTOCOL" --arg uuid "$UUID" \
         --arg pbk "$PUBLIC_KEY" --arg sid "$SHORT_ID" --arg enc "${ENCRYPTION:-none}" \
-        --arg pqv "${MLDSA_VERIFY:-}" --arg path "$XHTTP_PATH" --arg level "$SECURITY_LEVEL" '{
+        --arg pqv "${MLDSA_VERIFY:-}" --arg path "$XHTTP_PATH" --arg level "$SECURITY_LEVEL" \
+        --arg fbpath "$FB_XHTTP_PATH" --argjson hy2 "$HY2_ENABLED" --argjson hy2port "$HY2_PORT" \
+        --arg hy2pw "$HY2_PASSWORD" --arg cdn "${CDN_READY:-}" '{
       name: ("REALITY-" + $domain), address: $domain, port: 443, protocol: $protocol,
       uuid: $uuid, sni: $domain, fingerprint: "chrome", public_key: $pbk, short_id: $sid,
-      encryption: $enc, mldsa65_verify: $pqv, xhttp_path: $path, security_level: $level
+      encryption: $enc, mldsa65_verify: $pqv, xhttp_path: $path, security_level: $level,
+      fallback: {xhttp_path: $fbpath, cdn_domain: $cdn,
+                 hysteria2: (if $hy2 then {port: $hy2port, password: $hy2pw} else null end)}
     }' > "$CLIENT_INFO.tmp"
   chmod 600 "$CLIENT_INFO.tmp"
   mv "$CLIENT_INFO.tmp" "$CLIENT_INFO"
@@ -262,10 +317,92 @@ build_link() {
   ' "$CLIENT_INFO"
 }
 
+# Share links of the fallback lines, one per line (same UUID / VLESS Encryption as REALITY).
+build_fallback_links() {
+  jq -r '. as $c | $c.fallback as $f
+    | def xhttp($host; $name):
+        "vless://\($c.uuid)@\($host):443?" + ([
+          "encryption=" + ($c.encryption | @uri), "security=tls", "sni=" + $host, "fp=chrome",
+          "type=xhttp", "host=" + $host, "path=" + ($f.xhttp_path | @uri), "mode=auto"
+        ] | join("&")) + "#" + ($name | @uri);
+      xhttp($c.address; "XHTTP-TLS-" + $c.address),
+      (if $f.cdn_domain != "" then xhttp($f.cdn_domain; "XHTTP-CDN-" + $c.address) else empty end),
+      (if $f.hysteria2 != null
+       then "hysteria2://\($f.hysteria2.password)@\($c.address):\($f.hysteria2.port)/?sni=\($c.sni)&alpn=h3#"
+            + ("HY2-" + $c.address | @uri)
+       else empty end)
+  ' "$CLIENT_INFO"
+}
+
+# Complete Xray client config for v2rayN ("custom configuration", SOCKS port 10810; v2rayN
+# keeps its own 10808 in front of it): every line as an outbound, and a balancer that probes
+# them every minute and uses the fastest one that works. Also used by xray-check.
+build_client_xray() {
+  jq '. as $c | $c.fallback as $f
+    | def vless($tag; $host; $stream):
+        {tag: $tag, protocol: "vless", settings: {address: $host, port: 443, id: $c.uuid,
+          encryption: $c.encryption,
+          flow: (if $tag == "nax-reality" and $c.protocol == "vision" then "xtls-rprx-vision" else "" end)},
+         streamSettings: $stream};
+      def xhttp_tls($tag; $host):
+        vless($tag; $host; {network: "xhttp", security: "tls",
+          tlsSettings: {serverName: $host, fingerprint: "chrome"},
+          xhttpSettings: {host: $host, path: $f.xhttp_path, mode: "auto"}});
+    [ vless("nax-reality"; $c.address; ({
+          network: (if $c.protocol == "xhttp" then "xhttp" else "raw" end), security: "reality",
+          realitySettings: ({serverName: $c.sni, fingerprint: $c.fingerprint,
+                             publicKey: $c.public_key, shortId: $c.short_id}
+            + (if $c.mldsa65_verify != "" then {mldsa65Verify: $c.mldsa65_verify} else {} end))}
+          + (if $c.protocol == "xhttp" then {xhttpSettings: {path: $c.xhttp_path, mode: "auto"}} else {} end))),
+      xhttp_tls("nax-xhttp-tls"; $c.address) ]
+    + (if $f.cdn_domain != "" then [xhttp_tls("nax-xhttp-cdn"; $f.cdn_domain)] else [] end)
+    + (if $f.hysteria2 != null then [{tag: "nax-hy2", protocol: "hysteria",
+          settings: {version: 2, address: $c.address, port: $f.hysteria2.port},
+          streamSettings: {network: "hysteria", security: "tls",
+            tlsSettings: {serverName: $c.sni, alpn: ["h3"]},
+            hysteriaSettings: {version: 2, auth: $f.hysteria2.password}}}] else [] end)
+    | . as $lines
+    | {
+      log: {loglevel: "warning"},
+      inbounds: [
+        {tag: "socks", listen: "127.0.0.1", port: 10810, protocol: "socks", settings: {udp: true},
+         sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}},
+        {tag: "http", listen: "127.0.0.1", port: 10811, protocol: "http"}],
+      outbounds: ($lines + [{tag: "direct", protocol: "freedom"}, {tag: "block", protocol: "blackhole"}]),
+      observatory: {subjectSelector: ["nax-"], probeUrl: "https://www.gstatic.com/generate_204",
+                    probeInterval: "1m", enableConcurrency: true},
+      routing: {domainStrategy: "AsIs",
+        balancers: [{tag: "auto", selector: ["nax-"], strategy: {type: "leastPing"},
+                     fallbackTag: "nax-reality"}],
+        rules: [
+          {type: "field", ip: ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                               "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"],
+           outboundTag: "direct"},
+          {type: "field", network: "tcp,udp", balancerTag: "auto"}]}
+    }
+  ' "$CLIENT_INFO"
+}
+
+# Subscriptions served by nginx at https://<domain>/sub/<token>... (see show_client).
+write_subscriptions() {
+  [[ -d "$SUB_DIR" ]] || { record_warning "No $SUB_DIR (nginx not set up): subscriptions skipped."; return 0; }
+  local grp tmp
+  grp="$(stat -c %G "$SUB_DIR")"
+  tmp="$(mktemp)"
+  { build_link; build_fallback_links; } > "$tmp"
+  find "$SUB_DIR" -mindepth 1 -maxdepth 1 -type f -delete
+  base64 -w0 "$tmp" > "$SUB_DIR/$SUB_TOKEN.txt"
+  install -m 640 -o root -g "$grp" "$CLIENT_XRAY" "$SUB_DIR/$SUB_TOKEN-xray.json"
+  chown root:"$grp" "$SUB_DIR/$SUB_TOKEN.txt"; chmod 640 "$SUB_DIR/$SUB_TOKEN.txt"
+  rm -f "$tmp"
+}
+
 write_link_and_qr() {
   local link
   link="$(build_link)"
   (umask 077; printf '%s\n' "$link" > "$LINK_FILE")
+  (umask 077; build_client_xray > "$CLIENT_XRAY")
+  write_subscriptions
   rm -f "$QR_PNG"
   if qrencode -l L -o "$QR_PNG" "$link" 2>/dev/null; then
     chmod 600 "$QR_PNG"
@@ -289,6 +426,23 @@ show_client() {
     echo "(The link is too long for a terminal QR code - paranoid mode adds a 1.6 KB ML-KEM-768 and a 2.6 KB ML-DSA-65 key."
     echo " Copy the text above, or download $QR_PNG if it exists.)"
   fi
+  echo
+  show_fallbacks
+}
+
+show_fallbacks() {
+  local token domain cdn
+  token="$(read_secret subscription_token)"
+  [[ -n "$token" && -f "$SUB_DIR/$token.txt" ]] || return 0
+  domain="$(jq -r .address "$CLIENT_INFO")"
+  cdn="$(jq -r '.fallback.cdn_domain // ""' "$CLIENT_INFO")"
+  echo "Automatic fallback lines (REALITY, XHTTP over TLS$([[ -n "$cdn" ]] && echo ", XHTTP via Cloudflare"), Hysteria2):"
+  echo "  Subscription (Shadowrocket, v2rayN):  https://$domain/sub/$token.txt"
+  echo "  v2rayN custom config (auto-switch):   https://$domain/sub/$token-xray.json"
+  if [[ -n "$cdn" ]]; then
+    echo "  Same files via Cloudflare (if the server IP is blocked): https://$cdn/sub/$token.txt"
+  fi
+  echo "  Setup: docs/fallback-lines.md"
   echo
 }
 
@@ -314,6 +468,7 @@ fresh_install() {
   DECRYPTION=""; ENCRYPTION=""; MLDSA_SEED=""; MLDSA_VERIFY=""
   generate_core_keys
   apply_security_level
+  prepare_fallbacks
   render_config
   save_client_info
   write_link_and_qr
@@ -330,6 +485,7 @@ update_keep_keys() {
     return
   fi
   apply_security_level
+  prepare_fallbacks
   render_config
   save_client_info
   write_link_and_qr

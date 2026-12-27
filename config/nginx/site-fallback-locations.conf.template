@@ -1,0 +1,21 @@
+
+    # Fallback proxy line: VLESS + XHTTP over this site's real TLS, reached directly
+    # or through Cloudflare (cdn.<domain>). grpc_pass speaks h2c to Xray, which keeps
+    # XHTTP's streaming upload working for HTTP/1.1 and HTTP/2 clients alike.
+    location ^~ {{FB_XHTTP_PATH}} {
+        access_log off;
+        client_max_body_size 0;
+        client_body_timeout 1h;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+        grpc_set_header Host $host;
+        grpc_pass grpc://{{XHTTP_BACKEND}};
+    }
+
+    # Client subscriptions. File names start with a random token; without it: 404.
+    location ^~ /sub/ {
+        access_log off;
+        alias {{SUB_DIR}}/;
+        default_type text/plain;
+        expires -1;
+    }

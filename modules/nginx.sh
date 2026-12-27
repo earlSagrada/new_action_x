@@ -43,6 +43,12 @@ install_packages() {
   rm -f /etc/nginx/snippets/ariang.conf
 }
 
+nginx_group() {
+  local u
+  u="$(awk '$1=="user"{gsub(";","",$2); print $2; exit}' /etc/nginx/nginx.conf 2>/dev/null || true)"
+  id -gn "${u:-www-data}" 2>/dev/null || echo www-data
+}
+
 detect_capabilities() {
   local v
   v="$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
@@ -153,11 +159,18 @@ obtain_or_renew_cert() {
   fi
   [[ -f "$CERT_FULLCHAIN" && -f "$CERT_PRIVKEY" ]] || die "Certificate files not found after certbot run."
 
-  # Renewals happen via certbot.timer; nginx must reload to pick up the new cert.
+  # Renewals happen via certbot.timer; nginx must reload to pick up the new cert, and
+  # Xray's Hysteria2 line needs its own readable copy (Xray runs as an unprivileged user).
   install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
-  cat > /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh <<'EOF'
+  cat > /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh <<EOF
 #!/bin/sh
 systemctl reload nginx
+if [ -d "$XRAY_TLS_DIR" ] && [ -n "\${RENEWED_LINEAGE:-}" ]; then
+  g="\$(id -gn "\$(systemctl show -p User --value xray)" 2>/dev/null || echo nogroup)"
+  install -m 640 -o root -g "\$g" "\$RENEWED_LINEAGE/fullchain.pem" "$XRAY_TLS_DIR/fullchain.pem"
+  install -m 640 -o root -g "\$g" "\$RENEWED_LINEAGE/privkey.pem" "$XRAY_TLS_DIR/privkey.pem"
+  systemctl restart xray
+fi
 EOF
   chmod 755 /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh
   systemctl enable --now certbot.timer >/dev/null 2>&1 || true
@@ -185,10 +198,18 @@ configure_final_site() {
   fi
   export ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN
 
+  ensure_fallback_secrets
+  FALLBACK_LOCATIONS="$(<"${SCRIPT_DIR}/config/nginx/site-fallback-locations.conf.template")"
+  CDN_DOMAIN="${CDN_DOMAIN:-cdn.$DOMAIN}"
+  export FALLBACK_LOCATIONS CDN_DOMAIN XHTTP_BACKEND SUB_DIR HY2_PORT
+  # Subscription files hold credentials: readable by nginx only.
+  install -d -m 750 -o root -g "$(nginx_group)" "$SUB_DIR"
+
   # Block variables first so their own {{VARS}} get substituted afterwards.
   render_template "${SCRIPT_DIR}/config/nginx/site.conf.template" "$NGINX_SITE" \
-    ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
-    HTTP2_DIRECTIVE BACKEND_LISTEN_PARAMS REALITY_BACKEND SERVER_NAMES DOMAIN FILE_SUBDOMAIN WEBROOT
+    FALLBACK_LOCATIONS ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
+    HTTP2_DIRECTIVE BACKEND_LISTEN_PARAMS REALITY_BACKEND SERVER_NAMES DOMAIN FILE_SUBDOMAIN WEBROOT \
+    FB_XHTTP_PATH XHTTP_BACKEND SUB_DIR CDN_DOMAIN HY2_PORT
   if grep -q "{{" "$NGINX_SITE"; then
     die "Rendered nginx site still contains {{...}} tokens: $NGINX_SITE"
   fi

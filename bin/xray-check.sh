@@ -115,6 +115,38 @@ else
     $QUIET || sed 's/^/        /' "$tmpdir/client.log" | tail -n 10
   fi
   rm -rf "$tmpdir"
+
+  # Every fallback line, exactly as clients use it (real domain, real ports, Cloudflare).
+  client_xray=/etc/new_action_x/client-xray.json
+  if [[ -f "$client_xray" ]]; then
+    hdr "Fallback lines (automatic switching)"
+    hy2port="$(jq -r '.fallback.hysteria2.port // empty' "$CLIENT_INFO")"
+    if [[ -n "$hy2port" ]]; then
+      ss -Hulnp "sport = :$hy2port" 2>/dev/null | grep -q '"xray"' \
+        && ok "xray listens on UDP $hy2port (Hysteria2)" || bad "xray is not listening on UDP $hy2port"
+    fi
+    [[ "$(jq -r '.fallback.cdn_domain // ""' "$CLIENT_INFO")" == "" ]] \
+      && note "CDN line inactive: create cdn.$domain in Cloudflare (orange cloud), then new-action-x --update"
+    for tag in $(jq -r '.outbounds[].tag | select(startswith("nax-") and . != "nax-reality")' "$client_xray"); do
+      port=$(( 20000 + RANDOM % 20000 ))
+      tmpdir="$(mktemp -d)"
+      jq --arg t "$tag" --argjson port "$port" '{log: {loglevel: "warning"},
+        inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks", settings: {udp: false}}],
+        outbounds: [.outbounds[] | select(.tag == $t)]}' "$client_xray" > "$tmpdir/client.json"
+      "$XRAY_BIN" run -config "$tmpdir/client.json" >"$tmpdir/client.log" 2>&1 &
+      cpid=$!
+      sleep 2
+      trace="$(curl -sS --max-time 15 -x "socks5h://127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+      kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
+      if grep -q '^ip=' <<<"$trace"; then
+        ok "$tag works"
+      else
+        bad "$tag failed"
+        $QUIET || sed 's/^/        /' "$tmpdir/client.log" | tail -n 5
+      fi
+      rm -rf "$tmpdir"
+    done
+  fi
 fi
 
 if (( FAILS == 0 )); then

@@ -96,6 +96,16 @@ run_preflight() {
   if [[ -n "$ip" ]]; then PF_OK+=("Public IPv4: $ip"); else PF_WARN+=("Could not detect the public IPv4 (no outbound HTTPS?)."); fi
   _check_dns "$domain" "$ip"
   [[ "$profile" == "full" ]] && _check_dns "file.$domain" "$ip"
+  # Optional CDN fallback line: this one SHOULD be proxied by Cloudflare.
+  local cdn_addrs
+  cdn_addrs="$(resolve_a "cdn.$domain")"
+  if [[ -z "$cdn_addrs" ]]; then
+    PF_WARN+=("Optional: create cdn.$domain in Cloudflare (orange cloud) to enable the CDN fallback line.")
+  elif is_cloudflare_ip "$(head -n1 <<<"$cdn_addrs")"; then
+    PF_OK+=("cdn.$domain is proxied by Cloudflare (CDN fallback line)")
+  else
+    PF_WARN+=("cdn.$domain is not proxied by Cloudflare: turn its orange cloud ON for the CDN fallback line.")
+  fi
 
   # Ports: 80/tcp and 443/tcp must be free or already ours.
   local p owner

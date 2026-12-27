@@ -74,10 +74,11 @@ setup_firewall() {
   ufw allow 80/tcp  comment 'http (ACME + redirect)' >/dev/null
   ufw allow 443/tcp comment 'xray reality / https' >/dev/null
   ufw allow 443/udp comment 'http3' >/dev/null
+  ufw allow "$HY2_PORT/udp" comment 'hysteria2 (fallback line)' >/dev/null
   ufw default deny incoming >/dev/null
   ufw default allow outgoing >/dev/null
   ufw --force enable >/dev/null
-  log "Firewall active: allow SSH ($(ssh_ports | tr '\n' ' ')), 80/tcp, 443/tcp, 443/udp; deny everything else."
+  log "Firewall active: allow SSH ($(ssh_ports | tr '\n' ' ')), 80/tcp, 443/tcp, 443/udp, $HY2_PORT/udp; deny everything else."
 }
 
 harden_ssh() {

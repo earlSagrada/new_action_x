@@ -410,7 +410,7 @@ final_summary() {
     fi
     echo
     echo "Next steps:"
-    echo "  - Cloud firewall / security group: allow TCP 80, TCP 443, UDP 443 and your SSH port."
+    echo "  - Cloud firewall / security group: allow TCP 80, TCP 443, UDP 443, UDP $HY2_PORT and your SSH port."
     echo "    (Port 8500 from older versions is no longer used.)"
     [[ -f /var/run/reboot-required ]] && echo "  - Reboot to load the patched kernel:  sudo reboot"
     echo "  - Show link/QR again:   sudo new-action-x --show"

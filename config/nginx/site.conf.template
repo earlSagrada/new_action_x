@@ -5,6 +5,7 @@
 #               connection (browsers, probes) is forwarded here with PROXY protocol.
 #   127.0.0.1:8443 -> this nginx (real Let's Encrypt cert for {{DOMAIN}}).
 #   UDP 443  -> this nginx directly (HTTP/3).
+#   UDP {{HY2_PORT}} -> Xray Hysteria2 (fallback line).
 
 server {
     listen 80;
@@ -26,7 +27,8 @@ server {
     listen {{REALITY_BACKEND}} {{BACKEND_LISTEN_PARAMS}};
 {{LISTEN_QUIC_MAIN}}
 {{HTTP2_DIRECTIVE}}
-    server_name {{DOMAIN}};
+    # cdn.<domain> (orange cloud) reaches this block via Cloudflare -> REALITY fallback.
+    server_name {{DOMAIN}} {{CDN_DOMAIN}};
 
     include /etc/nginx/snippets/new-action-x-tls.conf;
 
@@ -36,6 +38,7 @@ server {
     location / {
         try_files $uri $uri/ =404;
     }
+{{FALLBACK_LOCATIONS}}
 {{ARIA2_LOCATIONS}}
 }
 {{FILE_SERVER_BLOCK}}

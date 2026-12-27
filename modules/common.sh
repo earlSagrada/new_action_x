@@ -18,6 +18,14 @@ LOG_DIR="/var/log/new_action_x"
 MIN_XRAY_VERSION="26.10.31"   # first release with MPTCP disabled by default (kernel RCE mitigation)
 REALITY_BACKEND="127.0.0.1:8443"
 
+# Fallback lines (clients switch automatically when the REALITY line is blocked):
+#   XHTTP over real TLS via nginx (directly, and through Cloudflare on cdn.<domain>)
+#   and Hysteria2 (QUIC) on its own UDP port.
+XHTTP_BACKEND="127.0.0.1:10443"
+HY2_PORT="${HY2_PORT:-2443}"
+SUB_DIR="/var/lib/new_action_x/sub"
+XRAY_TLS_DIR="/usr/local/etc/xray/tls"
+
 log()  { echo -e "\033[32m[*]\033[0m $*"; }
 warn() { echo -e "\033[33m[!]\033[0m $*"; }
 err()  { echo -e "\033[31m[x]\033[0m $*" >&2; }
@@ -43,6 +51,27 @@ write_secret() {
 read_secret() {
   local f="$SECRETS_DIR/$1"
   [[ -f "$f" ]] && head -n1 "$f" || true
+}
+
+# Secrets shared by nginx.sh (locations) and xray.sh (inbounds + client configs).
+# Generated once, then kept across updates.
+ensure_fallback_secrets() {
+  FB_XHTTP_PATH="$(read_secret fallback_xhttp_path)"
+  if [[ -z "$FB_XHTTP_PATH" ]]; then
+    FB_XHTTP_PATH="/$(openssl rand -hex 8)"
+    write_secret fallback_xhttp_path "$FB_XHTTP_PATH"
+  fi
+  HY2_PASSWORD="$(read_secret hysteria2_password)"
+  if [[ -z "$HY2_PASSWORD" ]]; then
+    HY2_PASSWORD="$(random_alnum 32)"
+    write_secret hysteria2_password "$HY2_PASSWORD"
+  fi
+  SUB_TOKEN="$(read_secret subscription_token)"
+  if [[ -z "$SUB_TOKEN" ]]; then
+    SUB_TOKEN="$(random_alnum 32)"
+    write_secret subscription_token "$SUB_TOKEN"
+  fi
+  export FB_XHTTP_PATH HY2_PASSWORD SUB_TOKEN
 }
 
 random_alnum() {
