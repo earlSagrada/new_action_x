@@ -12,8 +12,6 @@ ARIA2_DOWNLOAD_DIR="${ARIA2_DOWNLOAD_DIR:-${DOWNLOAD_DIR:-/var/www/${DOMAIN:-exa
 ARIA2_USER="${ARIA2_USER:-www-data}"
 ARIA2_GROUP="${ARIA2_GROUP:-www-data}"
 ARIA2_SERVICE_PATH="${ARIA2_SERVICE_PATH:-/etc/systemd/system/aria2.service}"
-# BitTorrent on a VPS easily triggers DMCA/abuse complaints and gets the IP flagged.
-ARIA2_ENABLE_BT="${ARIA2_ENABLE_BT:-false}"
 
 resolve_rpc_secret() {
   if [[ -n "${RPC_SECRET:-}" ]]; then return; fi
@@ -23,12 +21,31 @@ resolve_rpc_secret() {
   RPC_SECRET="${RPC_SECRET:-$(openssl rand -hex 16)}"
 }
 
+resolve_bt_setting() {
+  # Keep the existing managed setting on updates; fresh installs default to off.
+  if [[ ! -v ARIA2_ENABLE_BT ]]; then
+    ARIA2_ENABLE_BT=false
+    if [[ -f "$ARIA2_CONF" ]]; then
+      local rc=0
+      grep -qx 'enable-dht=true' "$ARIA2_CONF" || rc=$?
+      case "$rc" in
+        0) ARIA2_ENABLE_BT=true ;;
+        1) ;;
+        *) die "Could not read BitTorrent setting from $ARIA2_CONF." ;;
+      esac
+    fi
+  fi
+  case "$ARIA2_ENABLE_BT" in true|false) ;; *) die "ARIA2_ENABLE_BT must be true or false." ;; esac
+}
+
 bt_options() {
   if [[ "$ARIA2_ENABLE_BT" == "true" ]]; then
     cat <<'EOF'
 enable-dht=true
 enable-peer-exchange=false
 listen-port=51413
+dht-listen-port=51413
+dht-file-path=/var/lib/aria2/dht.dat
 bt-seed-unverified=true
 bt-save-metadata=true
 seed-ratio=0
@@ -47,6 +64,7 @@ EOF
 }
 
 install_aria2_component() {
+  resolve_bt_setting
   log "Setting up aria2..."
   apt_install aria2
 

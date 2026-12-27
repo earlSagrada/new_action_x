@@ -105,7 +105,7 @@ sudo new-action-x --reset-fb-password
 
 Options: `--protocol vision|xhttp`, `--paranoid` / `--standard`, `--ssh-keys-only`,
 `--no-firewall`, `--yes` (no questions; needs `--domain`), `--force` (ignore failed
-preflight). `ARIA2_ENABLE_BT=true` re-enables BitTorrent (off by default: DMCA/abuse risk).
+preflight). See [BitTorrent and magnet links](#bittorrent-and-magnet-links) for the aria2 opt-in.
 
 ### Transports
 
@@ -162,6 +162,36 @@ The credentials are stored in `/etc/new_action_x/secrets/uk_exit_proxy` and kept
   secret from the summary (`--show-rpc-token`). AriaNg stores this per browser.
 * FileBrowser: `https://file.<domain>/`, user `admin`, password from the summary.
   Downloads from aria2 land in `/var/www/<domain>/downloads` and appear there.
+
+### BitTorrent and magnet links
+
+AriaNg uses HTTPS for RPC, but aria2 connects to trackers and peers directly from the
+VPS, not through nginx or Xray. Fresh installs disable DHT and automatic `.torrent`
+following. aria2 also disables UDP trackers when DHT is off, so a magnet with only
+`udp://` trackers cannot find peers through them. If your VPS provider permits
+BitTorrent and you have permission to download the content, opt in on an existing
+full install:
+
+```bash
+sudo env ARIA2_ENABLE_BT=true new-action-x --update-no-xray
+```
+
+Updates keep the setting unless you explicitly pass `ARIA2_ENABLE_BT=false` with the
+same command. Enabled installs use TCP 51413 for inbound peers and UDP 51413 for
+DHT and UDP trackers. For inbound connectivity, allow those ports in both the VPS
+firewall and the provider's security group; the installer does not open them.
+Do not open RPC port 6800.
+
+If a magnet stays at `0 B` or waits for metadata, try a well-seeded public torrent you
+are allowed to download. Its `.torrent` file already contains the metadata and can
+help distinguish a magnet discovery problem from a stalled swarm. While the task is
+active, check the settings and local listeners on the VPS:
+
+```bash
+sudo grep -E '^(enable-dht|follow-torrent|listen-port|dht-listen-port|dht-file-path)=' /etc/aria2/aria2.conf
+sudo ss -ltnup 'sport = :51413'
+sudo journalctl -u aria2 -n 50 --no-pager
+```
 
 ### Vault web app (optional, Vercel)
 
