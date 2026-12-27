@@ -61,8 +61,28 @@ The user's clients are Shadowrocket and v2rayN 7.25.6 (Xray 26.12.22, mihomo, si
 - **Test harnesses that `sed`-extract function ranges from xray.sh** also need the constants defined above them (`UK_EXIT_DOMAINS`).
 - **The Xray docs show `"method": "hysteria"`** in the transport example. The working key is `streamSettings.network: "hysteria"`.
 
-## 5. Open items
+## 5. Follow-up (same day): YouTube via the UK residential exit, CDN certificate
 
-- The user creates `cdn.<domain>` (orange cloud, SSL Full), then `--update`. `xray-check` will then test the CDN line through Cloudflare.
+**YouTube via `uk-exit`** (commit `3fe62f4`)
+- `UK_EXIT_DOMAINS` now also covers `youtube.com`, `youtu.be`, `youtube-nocookie.com`, `youtubekids.com`, `googlevideo.com`, `ytimg.com`, `ggpht.com`, `youtubei.googleapis.com` (the app API) and `youtube.googleapis.com`.
+- YouTube signs each video URL for the IP that fetched the page or API. If only part of the traffic went through the proxy, playback would fail with 403.
+- UDP to these domains is routed to `block`, because the HTTP proxy cannot carry QUIC. Apps then fall back to TCP immediately.
+- Cost: IPRoyal static residential is "Unlimited traffic" (Fact, iproyal.com). The proxy (Glide, Glasgow, AS42689) measured ~65 Mbit/s from the VPS, which is enough for 4K.
+- Verified from the Windows PC through all four lines:
+  - `redirector.googlevideo.com/report_mapping` shows `2.216.x.x` (the residential IP);
+  - other sites still see the VPS IP;
+  - youtube.com returns 200.
+
+**CDN certificate** (commit `a04e584`)
+- The user created `cdn.<domain>` with Cloudflare SSL mode Full (strict), which gave 526.
+- `cdn.<domain>` now gets its own Let's Encrypt lineage (HTTP-01 works through Cloudflare) and its own server block. The shared TLS settings moved to `new-action-x-tls-common.conf`.
+- The deploy hook copies only the **main** lineage to Xray. Otherwise a cdn renewal would replace the Hysteria2 certificate with one for the wrong name.
+- The installer's self-test right after the certificate was issued showed a CDN failure; a re-run a minute later passed. ⚠ Unknown whether this was timing or something else; the first `xray-check` after any cdn change may need a retry.
+
+**Incident:** a `grep` on the update output printed the subscription token. The token was rotated (delete `secrets/subscription_token`, then `--update`); the old URLs return 404.
+- Lesson: always pipe installer output through a redaction `sed` for `sub/<token>`.
+
+## 6. Open items
+
 - Confirm in practice that Shadowrocket accepts VLESS Encryption on the VLESS lines.
 - Optional: a probe from inside China, to learn *how* the line gets blocked (IP vs protocol), which would show which lines really matter.
