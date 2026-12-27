@@ -30,14 +30,8 @@ SECURITY_LEVEL="${SECURITY_LEVEL:-standard}"
 
 # Optional UK residential exit (secret "uk_exit_proxy" = host:port:user:pass of an HTTP proxy,
 # set with `new-action-x --set-uk-exit`). ITVX rejects datacenter IPs ("Using a VPN?",
-# ITV-1T-102), and YouTube treats them as bots, so only these domains leave through it;
-# everything else stays direct. YouTube signs every video URL for the IP that requested the
-# page/API, so the site, the app API (youtubei.googleapis.com) and googlevideo.com must all
-# share this exit.
-UK_EXIT_DOMAINS='["domain:itv.com","domain:itvx.com","domain:itvstatic.com",
-  "domain:youtube.com","domain:youtu.be","domain:youtube-nocookie.com","domain:youtubekids.com",
-  "domain:googlevideo.com","domain:ytimg.com","domain:ggpht.com",
-  "domain:youtubei.googleapis.com","full:youtube.googleapis.com"]'
+# ITV-1T-102), so only these domains leave through it; everything else stays direct.
+UK_EXIT_DOMAINS='["domain:itv.com","domain:itvx.com","domain:itvstatic.com"]'
 
 # ---------------------------------------------------------------- install
 xray_version() {
@@ -280,10 +274,7 @@ render_config() {
         ($ukexit | capture("^(?<h>[^:]+):(?<p>[0-9]+):(?<u>[^:]+):(?<pw>.+)$")) as $x
         | .outbounds += [{protocol: "http", tag: "uk-exit",
                           settings: {address: $x.h, port: ($x.p | tonumber), user: $x.u, pass: $x.pw}}]
-        # The HTTP proxy cannot carry UDP: reject QUIC to these domains so apps fall back to
-        # TCP at once (instead of a slow timeout, or QUIC leaking out via the VPS IP).
-        | .routing.rules += [{type: "field", network: "udp", domain: $ukdomains, outboundTag: "block"},
-                             {type: "field", domain: $ukdomains, outboundTag: "uk-exit"}]
+        | .routing.rules += [{type: "field", domain: $ukdomains, outboundTag: "uk-exit"}]
       else . end
   ' "$template" > "$tmp"
 

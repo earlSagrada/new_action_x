@@ -74,8 +74,8 @@ Modes:
   --check             Run the health check (xray-check)
   --show-rpc-token    Print the Aria2 RPC secret
   --reset-fb-password Generate a new FileBrowser admin password
-  --set-uk-exit       Route ITVX and YouTube through a UK residential HTTP proxy; reads
-                      host:port:user:pass from stdin (both distrust datacenter IPs)
+  --set-uk-exit       Route ITVX through a UK residential HTTP proxy; reads
+                      host:port:user:pass from stdin (ITVX blocks datacenter IPs)
   --clear-uk-exit     Remove that proxy; all traffic leaves directly again
 
 Options:
@@ -488,7 +488,7 @@ set_uk_exit() {
   write_secret uk_exit_proxy "$line"
   export DOMAIN PROTOCOL SECURITY_LEVEL
   module xray.sh --update
-  log "ITVX and YouTube now leave through the UK proxy ${line%%:*}; everything else is unchanged."
+  log "ITVX now leaves through the UK proxy ${line%%:*}; everything else is unchanged."
 }
 
 clear_uk_exit() {

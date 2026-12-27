@@ -73,6 +73,9 @@ The user's clients are Shadowrocket and v2rayN 7.25.6 (Xray 26.12.22, mihomo, si
   - other sites still see the VPS IP;
   - youtube.com returns 200.
 
+**Reverted the same day** (commit `Revert "feat(xray): route YouTube…"`): even through the residential IP, YouTube still showed the "confirm you're not a bot" check. The user decided to keep only ITVX on `uk-exit`.
+- Inference: YouTube's bot check also weighs factors other than the IP type, for example a shared or flagged residential IP, the account, or the browser.
+
 **CDN certificate** (commit `a04e584`)
 - The user created `cdn.<domain>` with Cloudflare SSL mode Full (strict), which gave 526.
 - `cdn.<domain>` now gets its own Let's Encrypt lineage (HTTP-01 works through Cloudflare) and its own server block. The shared TLS settings moved to `new-action-x-tls-common.conf`.
