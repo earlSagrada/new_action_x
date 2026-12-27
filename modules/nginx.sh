@@ -6,9 +6,12 @@ set -euo pipefail
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_DIR="$(cd "$MODULE_DIR/.." && pwd)"
 source "$SCRIPT_DIR/modules/common.sh"
+# resolve_a / is_cloudflare_ip (cdn.<domain> gets its own certificate once it is proxied).
+source "$SCRIPT_DIR/modules/preflight.sh"
 
 NGINX_SITE="/etc/nginx/sites-available/aria2_suite.conf"
 TLS_SNIPPET="/etc/nginx/snippets/new-action-x-tls.conf"
+TLS_COMMON_SNIPPET="/etc/nginx/snippets/new-action-x-tls-common.conf"
 # OpenSSL >= 3.5 group tuples ("/"): the server prefers an earlier tuple even if that costs
 # a HelloRetryRequest. Hybrid PQ first; classical-only clients get P-384 when they support
 # it (256-bit curves are deprecated by the Dec 2026 NSA advisory) and X25519/P-256 last.
@@ -165,7 +168,7 @@ obtain_or_renew_cert() {
   cat > /etc/letsencrypt/renewal-hooks/deploy/new-action-x-reload.sh <<EOF
 #!/bin/sh
 systemctl reload nginx
-if [ -d "$XRAY_TLS_DIR" ] && [ -n "\${RENEWED_LINEAGE:-}" ]; then
+if [ -d "$XRAY_TLS_DIR" ] && [ "\${RENEWED_LINEAGE:-}" = "/etc/letsencrypt/live/$DOMAIN" ]; then
   g="\$(id -gn "\$(systemctl show -p User --value xray)" 2>/dev/null || echo nogroup)"
   install -m 640 -o root -g "\$g" "\$RENEWED_LINEAGE/fullchain.pem" "$XRAY_TLS_DIR/fullchain.pem"
   install -m 640 -o root -g "\$g" "\$RENEWED_LINEAGE/privkey.pem" "$XRAY_TLS_DIR/privkey.pem"
@@ -178,10 +181,32 @@ EOF
 
 render_tls_snippet() {
   SSL_ECDH_CURVE="$1"
-  export SSL_ECDH_CURVE
+  export SSL_ECDH_CURVE TLS_COMMON_SNIPPET
   mkdir -p /etc/nginx/snippets
+  render_template "${SCRIPT_DIR}/config/nginx/tls-common.conf.template" "$TLS_COMMON_SNIPPET" \
+    SSL_ECDH_CURVE ALT_SVC_HEADER
   render_template "${SCRIPT_DIR}/config/nginx/tls-params.conf.template" "$TLS_SNIPPET" \
-    CERT_FULLCHAIN CERT_PRIVKEY SSL_ECDH_CURVE ALT_SVC_HEADER
+    CERT_FULLCHAIN CERT_PRIVKEY TLS_COMMON_SNIPPET
+}
+
+# Separate certificate lineage for cdn.<domain>, so a Cloudflare misconfiguration can never
+# block renewal of the main certificate. HTTP-01 works through Cloudflare (port 80 is proxied
+# to this nginx, which serves /.well-known/acme-challenge/ for every host name).
+obtain_cdn_cert() {
+  local name="cdn.$DOMAIN" addrs a live
+  live="/etc/letsencrypt/live/$name/fullchain.pem"
+  addrs="$(resolve_a "$name")"
+  [[ -n "$addrs" ]] || return 0
+  for a in $addrs; do is_cloudflare_ip "$a" || return 0; done
+  if [[ -f "$live" ]] && openssl x509 -checkend $((30*24*3600)) -noout -in "$live" >/dev/null; then
+    return 0
+  fi
+  local args=(certonly --webroot -w "$WEBROOT" --cert-name "$name" -d "$name"
+              --key-type ecdsa --elliptic-curve secp384r1 --agree-tos --non-interactive --keep-until-expiring)
+  if [[ -n "${EMAIL:-}" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
+  log "Requesting Let's Encrypt certificate for $name (CDN line, via Cloudflare)..."
+  certbot "${args[@]}" \
+    || record_warning "Certificate for $name failed; the CDN line needs Cloudflare SSL mode 'Full' until it succeeds."
 }
 
 configure_final_site() {
@@ -201,15 +226,20 @@ configure_final_site() {
   ensure_fallback_secrets
   FALLBACK_LOCATIONS="$(<"${SCRIPT_DIR}/config/nginx/site-fallback-locations.conf.template")"
   CDN_DOMAIN="${CDN_DOMAIN:-cdn.$DOMAIN}"
-  export FALLBACK_LOCATIONS CDN_DOMAIN XHTTP_BACKEND SUB_DIR HY2_PORT
+  CDN_SERVER_BLOCK=""; MAIN_CDN_NAME="$CDN_DOMAIN"
+  if [[ -f "/etc/letsencrypt/live/$CDN_DOMAIN/fullchain.pem" ]]; then
+    CDN_SERVER_BLOCK="$(<"${SCRIPT_DIR}/config/nginx/site-cdn.conf.template")"
+    MAIN_CDN_NAME=""
+  fi
+  export FALLBACK_LOCATIONS CDN_DOMAIN CDN_SERVER_BLOCK MAIN_CDN_NAME TLS_COMMON_SNIPPET XHTTP_BACKEND SUB_DIR HY2_PORT
   # Subscription files hold credentials: readable by nginx only.
   install -d -m 750 -o root -g "$(nginx_group)" "$SUB_DIR"
 
   # Block variables first so their own {{VARS}} get substituted afterwards.
   render_template "${SCRIPT_DIR}/config/nginx/site.conf.template" "$NGINX_SITE" \
-    FALLBACK_LOCATIONS ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
+    CDN_SERVER_BLOCK FALLBACK_LOCATIONS ARIA2_LOCATIONS FILE_SERVER_BLOCK VAULT_LOCATIONS VAULT_ORIGIN LISTEN_V6_80 LISTEN_QUIC_MAIN LISTEN_QUIC_FILE \
     HTTP2_DIRECTIVE BACKEND_LISTEN_PARAMS REALITY_BACKEND SERVER_NAMES DOMAIN FILE_SUBDOMAIN WEBROOT \
-    FB_XHTTP_PATH XHTTP_BACKEND SUB_DIR CDN_DOMAIN HY2_PORT
+    FB_XHTTP_PATH XHTTP_BACKEND SUB_DIR CDN_DOMAIN MAIN_CDN_NAME TLS_COMMON_SNIPPET HY2_PORT
   if grep -q "{{" "$NGINX_SITE"; then
     die "Rendered nginx site still contains {{...}} tokens: $NGINX_SITE"
   fi
@@ -244,6 +274,7 @@ main() {
     configure_final_site
   fi
   obtain_or_renew_cert
+  obtain_cdn_cert
   configure_final_site
 }
 

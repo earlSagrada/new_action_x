@@ -27,8 +27,10 @@ sudo new-action-x --show      # prints the REALITY link, then the subscription U
 ## Enable the CDN line (one-time, in Cloudflare)
 
 1. In DNS, add an `A` record `cdn` pointing to the server IP, with **Proxied (orange cloud)**. The main domain and `file.` stay grey.
-2. Under SSL/TLS, set the mode to **Full**. "Flexible" does not work. "Full (strict)" also does not work, because the origin certificate does not cover `cdn.`.
-   - This is safe: the VLESS Encryption inside authenticates the server.
+2. Under SSL/TLS, choose **Full (strict)** (recommended) or **Full**. Do not use "Flexible".
+   - On the next `--update`, the installer gets a separate Let's Encrypt certificate for `cdn.` (HTTP-01 works through Cloudflare), so strict mode validates.
+   - Until that certificate exists, Cloudflare returns 526 in strict mode.
+   - It is a separate lineage, so a Cloudflare problem can never stop the main certificate from renewing.
 3. Under Network, make sure **gRPC** and **WebSockets** are on. They are on by default.
 4. Run `sudo new-action-x --update`. The CDN line now appears in the subscription, and `xray-check` tests it through Cloudflare.
 

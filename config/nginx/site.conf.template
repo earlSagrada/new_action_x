@@ -27,8 +27,8 @@ server {
     listen {{REALITY_BACKEND}} {{BACKEND_LISTEN_PARAMS}};
 {{LISTEN_QUIC_MAIN}}
 {{HTTP2_DIRECTIVE}}
-    # cdn.<domain> (orange cloud) reaches this block via Cloudflare -> REALITY fallback.
-    server_name {{DOMAIN}} {{CDN_DOMAIN}};
+    # Without its own certificate, cdn.<domain> is served here (Cloudflare SSL mode "Full").
+    server_name {{DOMAIN}} {{MAIN_CDN_NAME}};
 
     include /etc/nginx/snippets/new-action-x-tls.conf;
 
@@ -41,4 +41,5 @@ server {
 {{FALLBACK_LOCATIONS}}
 {{ARIA2_LOCATIONS}}
 }
+{{CDN_SERVER_BLOCK}}
 {{FILE_SERVER_BLOCK}}

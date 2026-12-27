@@ -236,7 +236,7 @@ prepare_fallbacks() {
   $HY2_ENABLED || record_warning "Hysteria2 line skipped: no certificate in /etc/letsencrypt/live/$DOMAIN yet."
   detect_cdn
   if [[ -z "$CDN_READY" ]]; then
-    record_warning "CDN line not active: create 'cdn.$DOMAIN' in Cloudflare (proxied / orange cloud, SSL mode Full), then run 'new-action-x --update'."
+    record_warning "CDN line not active: create 'cdn.$DOMAIN' in Cloudflare (proxied / orange cloud, SSL mode Full (strict)), then run 'new-action-x --update'."
   fi
 }
 

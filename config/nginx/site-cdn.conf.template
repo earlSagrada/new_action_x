@@ -1,0 +1,20 @@
+
+# cdn.{{DOMAIN}}: reached only through Cloudflare (orange cloud) -> Xray REALITY fallback
+# -> here. Own certificate, so Cloudflare's "Full (strict)" mode works.
+server {
+    listen {{REALITY_BACKEND}} {{BACKEND_LISTEN_PARAMS}};
+{{HTTP2_DIRECTIVE}}
+    server_name {{CDN_DOMAIN}};
+
+    ssl_certificate /etc/letsencrypt/live/{{CDN_DOMAIN}}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{CDN_DOMAIN}}/privkey.pem;
+    include {{TLS_COMMON_SNIPPET}};
+
+    root {{WEBROOT}};
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+{{FALLBACK_LOCATIONS}}
+}
